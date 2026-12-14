@@ -11,6 +11,7 @@ codex
 
 | 命令 | 效果 |
 | --- | --- |
+| `pxsh --login` | 试用[登录后自动连接](#登录后自动连接)，未设置默认主机时显示选择菜单 |
 | `pxsh use linux-a` | 打开本地 Bash，后续启动的 Bash 走 SSH，适合连续使用多个本地程序 |
 | `pxsh run linux-a -- codex` | 只启动一个本地程序，后续 Bash 走 SSH，程序退出时结束会话 |
 | `pxsh enter linux-a` | 直接进入远端 SSH 终端，后续输入都交给远端 |
@@ -34,7 +35,9 @@ pxsh list
 
 本机需要 OpenSSH 客户端。`doctor` 检查私有挂载、Linux 伪终端和 ssh 程序，不连接远端。`use` 和 `run` 的严格模式依赖 Linux 用户及挂载命名空间、可读的 /proc 和可写的用户运行目录。部分系统或容器会限制这些功能。`enter` 和 `exec` 无需挂载权限。
 
-从旧版本升级前请退出旧会话。0.3 起忽略 SSH 配置中的 `# pxsh-shell`、`# pxsh-cwd` 及旧版同类注释。若之前依赖指定目录，请先确认远端实际工作目录。
+从旧版本升级前请退出旧会话。0.4 起 `local` 是本机保留名。若 SSH 配置中已有 `Host local`，请先换一个别名。旧会话记录无法被新版读取。`exec` 只接受 SSH 主机。
+
+0.3 起忽略 SSH 配置中的 `# pxsh-shell`、`# pxsh-cwd` 及旧版同类注释。若之前依赖指定目录，请先确认远端实际工作目录。
 
 ## 2. 直接使用 SSH 配置
 
@@ -68,6 +71,45 @@ pxsh exec windows-b 'pwsh -NoProfile -Command "Get-Location"'
 
 上述示例要求远端能解释对应语法并已安装所调用的程序。Windows 可以直接使用远端默认 Shell 支持的命令。`use` 和 `run` 转发的 Bash 调用需要远端能运行 `bash` 并能解析 POSIX 引号，默认使用 cmd.exe 的主机不满足这个条件。
 
+### 登录后自动连接
+
+如果希望一打开终端就进入 SSH 主机，在已有的 Host 行上增加别名 `pxsh-default`。请保留真实的 HostName，首次连接先用普通 SSH 验证该别名。
+
+```sshconfig
+Host linux-a pxsh-default
+    HostName linux.example.org
+    User dev
+```
+
+在本机交互终端运行 `pxsh --login` 试用。登录模式依次查找 `PXSH_DEFAULT`、旧版 `RENV_DEFAULT`、SSH 配置中明确声明的 `pxsh-default`。都没有时显示菜单，输入 `0` 或 `local` 进入本机。每个终端单独选择，切换不会修改默认值。
+
+- 进入远端后，按 **Ctrl+]** 再输入 `local codex`。Codex 在本机启动，后续 Bash 调用发到当前主机。若本地程序依赖启动脚本添加的 PATH，请使用完整路径。自动连接前 pxsh 不会读取本地 Bash 的启动脚本。
+- 按 **Ctrl+]** 输入 `switch local` 切回本机。若正在运行本地 Agent，新 Bash 调用也改为本地执行。用 `switch -` 切回上一目标，原有进程不会迁移。
+- 从外部通过 SSH 登录这台 Linux 机器时，登录入口检测到 `SSH_CONNECTION`、`SSH_CLIENT` 或 `SSH_TTY` 会启动本机 Bash，避免再次自动连接。需要继续连接其他机器时显式运行 `pxsh enter HOST` 即可。
+- 没有活动会话时，`pxsh -c`、`pxsh -lc` 及非交互登录调用交给本地 Bash。作为 Bash 转发入口运行时若会话丢失，pxsh 仍会拒绝执行。
+- 登录时若 SSH 连接失败，输入 `retry` 重试、`local` 明确进入本机或 `exit` 退出。会话目录不可用时，选择 `local` 可进入独立 Bash 修复，此时没有控制栏。
+
+### 可选安装为当前用户的登录 Shell
+
+只想让特定终端自动连接，可以将该终端的启动命令设为 `pxsh --login`。使用 `chsh` 则会更改当前账户的登录 Shell，影响使用该设置的其他程序。终端如果指定了其他启动命令，仍会使用原来的命令。
+
+先确认本机已安装 Bash 和 OpenSSH，记下第一条命令显示的原登录 Shell。以下操作从解压出的 `pxsh` 目录执行，安装到固定的系统路径。
+
+```sh
+getent passwd "$(id -un)" | cut -d: -f7
+sudo install -o root -g root -m 0755 ./pxsh /usr/local/bin/pxsh
+/usr/local/bin/pxsh --login
+```
+
+确认自动连接、`switch local` 和退出均正常后，保留一个已登录的本地终端，再执行以下命令。普通用户的 `chsh` 通常要求路径已在 `/etc/shells` 中。
+
+```sh
+grep -Fxq /usr/local/bin/pxsh /etc/shells || printf '%s\n' /usr/local/bin/pxsh | sudo tee -a /etc/shells
+chsh -s /usr/local/bin/pxsh
+```
+
+另开一次本机登录验证，已有会话不会改变。**卸载或移动 pxsh 前先恢复原登录 Shell**，例如原来是 Bash 就运行 `chsh -s /bin/bash`，确认可以重新登录后再删除二进制。若文件已被移除，登录入口自身的恢复功能也无法启动。
+
 ## 3. 终端里的操作
 
 `pxsh use` 或 `pxsh enter` 省略主机名时可从列表选择。若已设置 `PXSH_DEFAULT` 或旧版 `RENV_DEFAULT`，则依次优先使用其中第一个非空值。
@@ -77,18 +119,19 @@ pxsh exec windows-b 'pwsh -NoProfile -Command "Get-Location"'
 | 控制命令 | 效果 |
 | --- | --- |
 | `switch` | 从列表选择编号或别名 |
-| `switch linux-b` | 检查连接后切换当前会话 |
+| `switch linux-b` | 切换到指定的 SSH 主机 |
+| `switch local` | 切换到本机，与 SSH 主机分别保留终端状态 |
 | `switch -` | 返回上一个目标 |
 | `list` / `status` | 查看环境列表或当前会话编号和目标 |
-| `local pi` | 在 `enter` 会话中，从启动 pxsh 的本地目录运行 pi，使用严格 Bash 转发 |
+| `local pi` | 在登录或 `enter` 会话中，从启动 pxsh 的本地目录运行 pi，使用严格 Bash 转发 |
 | `local --path pi` | 同上，仅使用 PATH 与 SHELL 转发 |
 | `back` | 关闭控制栏 |
 | `send ctrl-]` | 把保留的 Ctrl+] 发送给前台程序 |
 | `exit` | 结束本次 pxsh 及其持有的终端 |
 
-在 `enter` 中切换主机时，旧 SSH 终端暂留，切回后可以继续原来的 cd、export 和进程。每个后台终端最多缓存最近 128 KiB 输出。前台 SSH 退出时会话结束，远端自行脱离终端的进程可能继续运行。
+在登录模式或 `enter` 中切换主机时，旧终端暂留，切回后可以继续原来的 cd、export 和进程。每个后台终端最多缓存最近 128 KiB 输出。前台 SSH 退出时会话结束，远端自行脱离终端的进程可能继续运行。
 
-在 `use` 中可以直接启动本地程序。若已在会话内，使用控制栏切换目标。由 `run` 启动的程序退出后，pxsh 返回它的退出码。由控制栏 `local` 启动的程序退出后返回当前目标的 SSH。
+在 `use` 中可以直接启动本地程序。若已在会话内，使用控制栏切换目标。由 `run` 启动的程序退出后，pxsh 返回它的退出码。由控制栏 `local` 启动的程序退出后返回当前目标的终端。
 
 ## 4. 两个本地 Agent 同时工作
 
@@ -107,7 +150,7 @@ pxsh switch sAb1234 linux-b
 pxsh switch sAb1234 -
 ```
 
-- 启动本地会话和切换目标前，通过 SSH 执行 `exit 0` 检查连接。连接失败时保留旧目标，转发失败不会自动回落本地。检查不会验证远端 Bash 是否已安装。
+- 为本地程序选择远端或切换到新主机时，通过 SSH 执行 `exit 0` 检查连接。切到本机和在控制栏直接恢复已打开的交互终端无需重连。连接失败时保留旧目标，转发失败不会自动回落本地。检查不会验证远端 Bash 是否已安装。
 - 已启动的 Bash 和正在执行的任务仍属于原主机。只有新建的 Bash 使用新目标。Agent 的对话上下文不会自动改变，切换系统或项目时请提醒它。
 - 各次转发是独立执行。交互 SSH 里的 cd、export 和本地终端的工作目录不会自动传给下一次调用。要共享上下文，请在同一条命令内完成多步操作。
 - 标准流不全是终端时，`run` 和 `use` 不启用控制栏，仍支持从外部切换。

@@ -140,6 +140,8 @@ pub struct State {
 
 // 只记录配置路径和前后两个目标，不写入命令或环境变量。
 const MAX_STATE: usize = 1024 * 1024;
+// 旧会话中的 local 是 SSH 别名，不能被新版转发器解释为本机。
+const FORMAT: &str = "pxsh/2\n";
 
 impl State {
     fn valid_targets(&self) -> bool {
@@ -166,7 +168,10 @@ impl State {
         if data.len() > MAX_STATE || data.contains(['\0', '\r']) {
             return Err("会话记录无效".into());
         }
-        let mut fields = data.split_terminator('\n');
+        let mut fields = data
+            .strip_prefix(FORMAT)
+            .ok_or("会话版本不兼容，请退出旧会话后重新启动 pxsh")?
+            .split_terminator('\n');
         let mut next = || fields.next().map(str::to_owned).ok_or("会话记录不完整");
         let state = Self {
             file: next()?,
@@ -182,6 +187,7 @@ impl State {
     // 仅在新会话初始化或持有 update_lock 时调用。读者只会看到完整的快照。
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let mut data = String::with_capacity(256);
+        data.push_str(FORMAT);
         for field in [&self.file, &self.current, &self.previous] {
             if field.contains(['\0', '\r', '\n']) {
                 return Err("会话配置含无效字符".into());
@@ -226,7 +232,7 @@ mod tests {
         let path = dir.join("state");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "/配置/ssh config\ndev\n\n"
+            "pxsh/2\n/配置/ssh config\ndev\n\n"
         );
         assert_eq!(State::load(&dir).unwrap().current, state.current);
         state.previous = "test".into();
@@ -238,8 +244,9 @@ mod tests {
         for invalid in [
             "foo\nbar\n",
             "/config\ndev\nbash\n/a b\n\n\n\n",
-            "\ndev\n-o\n",
-            "\ninvalid host\n\n",
+            "\nlocal\n\n",
+            "pxsh/2\n\ndev\n-o\n",
+            "pxsh/2\n\ninvalid host\n\n",
         ] {
             fs::write(&path, invalid).unwrap();
             assert!(State::load(&dir).is_err());

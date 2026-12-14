@@ -37,6 +37,29 @@ fn system_bash() -> Result<&'static Path, String> {
         .ok_or_else(|| "系统没有可执行的标准 Bash".into())
 }
 
+// 在普通登录环境使用系统 Bash。在严格模式内，系统入口已被本程序覆盖，
+// 必须使用命名空间里预留的原始 Bash，不能通过 PATH 再次调用转发器。
+pub fn native_bash(session: Option<&Path>, login: bool) -> Result<Command, String> {
+    let saved = session.map(|dir| dir.join("original-bash"));
+    let path = match saved.as_deref().filter(|p| executable(p)) {
+        Some(path) => path,
+        None => system_bash()?,
+    };
+    let target = fs::metadata(path).map_err(|e| e.to_string())?;
+    let this = fs::metadata(SELF).map_err(|e| e.to_string())?;
+    if (target.dev(), target.ino()) == (this.dev(), this.ino()) {
+        return Err("本地 Bash 入口指向 pxsh，已停止递归调用".into());
+    }
+    let mut cmd = Command::new(path);
+    cmd.arg0(if login { "-bash" } else { "bash" });
+    if session.is_none() {
+        cmd.env("SHELL", path)
+            .env_remove("PXSH_SESSION")
+            .env_remove("PXSH_SESSION_DIR");
+    }
+    Ok(cmd)
+}
+
 fn bind(src: &Path, dest: &Path) -> Result<(), String> {
     let name = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| "挂载路径包含 NUL");
     let src = name(src)?;

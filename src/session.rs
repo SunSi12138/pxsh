@@ -4,6 +4,7 @@ use crate::{
     ssh,
     state::{self, Runtime, State},
     sys::{self, Child, Signals, Terminal},
+    LOCAL,
 };
 use libc as c;
 use std::{
@@ -14,10 +15,17 @@ use std::{
 };
 
 fn probe(file: &str, host: &str) -> Result<(), String> {
+    if host == LOCAL {
+        return Ok(());
+    }
     sys::probe(ssh(file, host, Some(("exit 0", false))))
 }
 
 pub fn switch(dir: &Path, destination: &str) -> Result<String, String> {
+    change_target(dir, destination, &[])
+}
+
+fn change_target(dir: &Path, destination: &str, retained: &[Pane]) -> Result<String, String> {
     let _guard = state::update_lock(dir)?;
     let mut state = State::load(dir)?;
     let next = if destination == "-" {
@@ -31,8 +39,12 @@ pub fn switch(dir: &Path, destination: &str) -> Result<String, String> {
     if next == state.current {
         return Ok(state.current);
     }
-    probe(&state.file, &next)
-        .map_err(|e| format!("switch failed: {}，仍使用 {} ({e})", next, state.current))?;
+    Hosts::check_local(&state.file, &next)?;
+    // 已经打开的交互终端可以直接恢复，不要求重新通过非交互认证。
+    if !retained.iter().any(|p| p.host.as_ref() == Some(&next)) {
+        probe(&state.file, &next)
+            .map_err(|e| format!("switch failed: {}，仍使用 {} ({e})", next, state.current))?;
+    }
     state.previous = state.current;
     state.current = next;
     state.save(dir)?;
@@ -117,6 +129,7 @@ struct Session {
     file: String,
     current: String,
     standalone: bool,
+    login: bool,
     editing: bool,
     picker: Option<Hosts>,
     line: Vec<u8>,
@@ -133,11 +146,17 @@ impl Session {
                     .position(|p| p.host.as_ref() == Some(&self.current))
             })
     }
-    fn local(&self) -> bool {
+    fn has_client(&self) -> bool {
         self.panes.iter().any(|p| p.host.is_none())
     }
     fn status(&self) -> String {
-        let kind = if self.local() { "本地程序" } else { "SSH" };
+        let kind = if self.has_client() {
+            "本地程序"
+        } else if self.current == LOCAL {
+            "本地终端"
+        } else {
+            "SSH"
+        };
         format!("[pxsh {}] {}  · {kind}", self.runtime.id, self.current)
     }
     fn say(&self, text: &str) {
@@ -173,13 +192,17 @@ impl Session {
         if self.panes.iter().any(|p| p.host.as_deref() == Some(host)) {
             return Ok(());
         }
-        let cmd = ssh(&self.file, host, None);
+        let cmd = if host == LOCAL {
+            platform::native_bash(None, self.login)?
+        } else {
+            ssh(&self.file, host, None)
+        };
         let child = Child::spawn(Some(&self.tty), || Ok(cmd))?;
         self.panes.push(Pane::new(child, Some(host.to_owned())));
         Ok(())
     }
     fn start_local(&mut self, local: Local<'_>, path_only: bool) -> Result<(), String> {
-        if self.local() {
+        if self.has_client() {
             return Err("当前已有本地程序，先退出该程序".into());
         }
         if matches!(local, Local::Program([])) {
@@ -204,7 +227,7 @@ impl Session {
         if next == self.current {
             return Ok(());
         }
-        if !self.local() {
+        if !self.has_client() {
             self.ensure_shell(&next)?;
         }
         self.current = next;
@@ -281,7 +304,12 @@ impl Session {
                     return self.prompt();
                 }
                 [host] => {
-                    switch(&self.runtime.dir, host)?;
+                    let retained = if self.has_client() {
+                        &[][..]
+                    } else {
+                        &self.panes[..]
+                    };
+                    change_target(&self.runtime.dir, host, retained)?;
                     self.sync(false)?;
                     self.say(&self.status());
                 }
@@ -454,12 +482,14 @@ impl Session {
     }
 }
 
-pub fn run(
-    file: String,
-    current: String,
-    local: Option<Local<'_>>,
-    path_only: bool,
-) -> Result<i32, String> {
+pub enum Mode<'a> {
+    Enter,
+    Login,
+    Client(Local<'a>, bool),
+}
+
+pub fn run(file: String, current: String, mode: Mode<'_>) -> Result<i32, String> {
+    Hosts::check_local(&file, &current)?;
     let mut signals = Signals::new()?;
     let runtime = Runtime::new()?;
     State {
@@ -469,7 +499,8 @@ pub fn run(
     }
     .save(&runtime.dir)?;
     let tty = Terminal::new()?;
-    if !tty.enabled() && local.is_none() {
+    let standalone = matches!(mode, Mode::Client(..));
+    if !tty.enabled() && !standalone {
         return Err("enter 需要真实终端，非交互执行请用 pxsh exec".into());
     }
     // A non-interactive launcher has no terminal to switch. Its Bash shims
@@ -485,15 +516,16 @@ pub fn run(
         runtime,
         file,
         current: current.clone(),
-        standalone: local.is_some(),
+        standalone,
+        login: matches!(mode, Mode::Login),
         editing: false,
         picker: None,
         line: Vec::new(),
         exit: None,
     };
-    match local {
-        Some(local) => session.start_local(local, path_only)?,
-        None => session.ensure_shell(&current)?,
+    match mode {
+        Mode::Client(local, path_only) => session.start_local(local, path_only)?,
+        Mode::Enter | Mode::Login => session.ensure_shell(&current)?,
     }
     if session.tty.enabled() {
         session.say(&format!("{}  ·  Ctrl+] 打开控制栏", session.status()));

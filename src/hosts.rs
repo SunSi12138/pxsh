@@ -6,7 +6,10 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub struct Hosts(Vec<String>);
+pub struct Hosts {
+    names: Vec<String>,
+    local_alias: bool,
+}
 
 impl Hosts {
     pub fn read(path: &str) -> Result<Self, String> {
@@ -29,11 +32,21 @@ impl Hosts {
         for (name, i) in parser.index {
             names[i] = name;
         }
-        Ok(Self(names))
+        let local_alias = names.iter().any(|s| s == crate::LOCAL);
+        names.retain(|s| s != crate::LOCAL);
+        Ok(Self { names, local_alias })
     }
 
     pub fn list(&self) -> &[String] {
-        &self.0
+        &self.names
+    }
+
+    // 旧版允许把 local 作为 SSH 别名，升级后不能静默改为本机执行。
+    pub fn check_local(file: &str, target: &str) -> Result<(), String> {
+        if target == crate::LOCAL && Self::read(file)?.local_alias {
+            return Err("SSH 配置中已有 Host local，请为该主机换一个别名后再使用本机模式".into());
+        }
+        Ok(())
     }
 
     pub fn target(name: &str) -> Result<String, String> {
