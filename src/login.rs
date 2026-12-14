@@ -1,5 +1,5 @@
 //! Linux login(1) 用 -pxsh 作为 argv[0]。终端也可能直接启动 $SHELL 或传 -l。
-use crate::{choose, platform, session, sys, LOCAL};
+use crate::{default_host, platform, session, sys, LOCAL};
 use std::{
     env,
     ffi::OsString,
@@ -49,7 +49,7 @@ pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
         let target = if rescue {
             Ok(LOCAL.into())
         } else {
-            choose("", true)
+            default_host(true)
         };
         match target.and_then(|host| session::run(String::new(), host, session::Mode::Login)) {
             Ok(code @ (126 | 255)) => {

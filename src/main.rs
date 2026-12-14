@@ -24,8 +24,8 @@ const VERSION: &str = concat!("pxsh ", env!("CARGO_PKG_VERSION"));
 const LOCAL: &str = "local";
 const HELP: &str = r#"Linux SSH 会话切换
   pxsh [enter] [HOST]                     进入 SSH 终端，local 进入本机
-  pxsh --login                            试用登录模式，默认连接 pxsh-default
-  pxsh use [--path] [HOST]                打开本地终端，后续 Bash 调用走 SSH
+  pxsh --login                            登录模式，支持 SSH 别名 pxsh-default
+  pxsh use [--path] [HOST]                打开本地终端，后续 Bash 调用使用当前目标
   pxsh list                               列出本机和 SSH 配置中的具体 Host
   pxsh exec HOST 'COMMAND'                在远端执行一条命令
   pxsh run [--path] HOST -- PROGRAM [ARGS...]
@@ -34,7 +34,8 @@ const HELP: &str = r#"Linux SSH 会话切换
   pxsh switch SESSION HOST                从另一终端切换，用 - 返回上一目标
   pxsh doctor                             检查严格模式与终端依赖，不连接远端
 
-enter 和 use 省略 HOST 时使用 PXSH_DEFAULT 或交互选取。-F FILE 指定 OpenSSH 配置。
+交互启动时若未配置默认目标，直接进入 local。按 Ctrl+] 输入 switch 选择环境。
+enter 和 use 省略 HOST 时优先使用 PXSH_DEFAULT。-F FILE 指定 OpenSSH 配置。
 enter 沿用 SSH 登录配置，exec 把命令原样交给 SSH。exit 退出当前终端。
 按 Ctrl+] 打开控制栏，支持 switch local、switch HOST、switch -、local PROGRAM、exit。
 默认用私有挂载转发 Bash。--path 仅覆盖 PATH 与 SHELL，绝对路径仍在本机。
@@ -95,30 +96,22 @@ fn select(hosts: &Hosts, input: &str) -> Result<String, String> {
         .cloned()
         .ok_or_else(|| "无效序号".into())
 }
-fn choose(file: &str, login: bool) -> Result<String, String> {
+fn default_host(login: bool) -> Result<String, String> {
     for key in ["PXSH_DEFAULT", "RENV_DEFAULT"] {
-        if let Ok(s) = env::var(key) {
+        if let Some(s) = env::var_os(key) {
             if !s.is_empty() {
-                return Hosts::target(&s);
+                return Hosts::target(s.to_str().ok_or("默认目标需要 UTF-8")?);
             }
         }
     }
+    // 不能让没有明确目标的管道命令因交互默认值变化而在本机运行。
     if !io::stdin().is_terminal() {
         return Err("请指定目标 Host 或设置 PXSH_DEFAULT".into());
     }
-    let hosts = Hosts::read(file)?;
-    if login && hosts.list().iter().any(|h| h == "pxsh-default") {
+    if login && Hosts::read("")?.list().iter().any(|h| h == "pxsh-default") {
         return Ok("pxsh-default".into());
     }
-    sys::send(
-        2,
-        format!("{}选择目标 (序号或名称)> ", inventory(&hosts, true)).as_bytes(),
-    )?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Hosts::target(&select(&hosts, line.trim())?)
+    Ok(LOCAL.into())
 }
 
 fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
@@ -248,7 +241,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                     return Err("已在 pxsh 会话中，请按 Ctrl+] 后输入 switch HOST".into());
                 }
                 let target = match rest {
-                    [] => choose(&file, false)?,
+                    [] => default_host(false)?,
                     [host] => Hosts::target(host)?,
                     _ => return Err("用法 pxsh use [--path] [HOST]".into()),
                 };
@@ -270,7 +263,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
         }
         _ => {
             let t = match if cmd == "enter" { rest } else { args } {
-                [] => choose(&file, false)?,
+                [] => default_host(false)?,
                 [h] => Hosts::target(h)?,
                 _ => return Err("用法 pxsh enter [HOST]".into()),
             };

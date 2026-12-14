@@ -11,7 +11,7 @@ codex
 
 | 命令 | 效果 |
 | --- | --- |
-| `pxsh --login` | 试用[登录后自动连接](#登录后自动连接)，未设置默认主机时显示选择菜单 |
+| `pxsh --login` | 试用[登录后自动连接](#登录后自动连接)，未设置默认主机时直接进入本机 |
 | `pxsh use linux-a` | 打开本地 Bash，后续启动的 Bash 走 SSH，适合连续使用多个本地程序 |
 | `pxsh run linux-a -- codex` | 只启动一个本地程序，后续 Bash 走 SSH，程序退出时结束会话 |
 | `pxsh enter linux-a` | 直接进入远端 SSH 终端，后续输入都交给远端 |
@@ -81,7 +81,7 @@ Host linux-a pxsh-default
     User dev
 ```
 
-在本机交互终端运行 `pxsh --login` 试用。登录模式依次查找 `PXSH_DEFAULT`、旧版 `RENV_DEFAULT`、SSH 配置中明确声明的 `pxsh-default`。都没有时显示菜单，输入 `0` 或 `local` 进入本机。每个终端单独选择，切换不会修改默认值。
+在本机交互终端运行 `pxsh --login` 试用。登录模式依次查找 `PXSH_DEFAULT`、旧版 `RENV_DEFAULT`、SSH 配置中明确声明的 `pxsh-default`。都没有时直接进入 `local`。按 **Ctrl+]** 后输入 `switch` 可打开环境列表。每个终端单独选择，切换不会修改默认值。
 
 - 进入远端后，按 **Ctrl+]** 再输入 `local codex`。Codex 在本机启动，后续 Bash 调用发到当前主机。若本地程序依赖启动脚本添加的 PATH，请使用完整路径。自动连接前 pxsh 不会读取本地 Bash 的启动脚本。
 - 按 **Ctrl+]** 输入 `switch local` 切回本机。若正在运行本地 Agent，新 Bash 调用也改为本地执行。用 `switch -` 切回上一目标，原有进程不会迁移。
@@ -112,13 +112,13 @@ chsh -s /usr/local/bin/pxsh
 
 ## 3. 终端里的操作
 
-`pxsh use` 或 `pxsh enter` 省略主机名时可从列表选择。若已设置 `PXSH_DEFAULT` 或旧版 `RENV_DEFAULT`，则依次优先使用其中第一个非空值。
+在交互终端运行 `pxsh`、`pxsh enter` 或 `pxsh use`，省略主机名时依次使用 `PXSH_DEFAULT`、旧版 `RENV_DEFAULT` 中的第一个非空值。两者都未设置时直接进入 `local`。`pxsh-default` 别名仅在登录模式下自动使用。通过管道给 `pxsh use` 传入命令时，仍需指定目标或设置默认主机环境变量。
 
 按 **Ctrl+]** 打开本地控制栏，在 `pxsh>` 后输入命令并按回车。按 Esc、Ctrl+C 或直接回车返回。控制栏不执行 Shell 展开，带空格的本地参数可用引号。
 
 | 控制命令 | 效果 |
 | --- | --- |
-| `switch` | 从列表选择编号或别名 |
+| `switch` | 从列表选择编号或别名，`0` 表示本机 |
 | `switch linux-b` | 切换到指定的 SSH 主机 |
 | `switch local` | 切换到本机，与 SSH 主机分别保留终端状态 |
 | `switch -` | 返回上一个目标 |

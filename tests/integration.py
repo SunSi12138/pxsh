@@ -184,15 +184,32 @@ class PxshTests(unittest.TestCase):
                 term.check_shell("dev")
                 term.finish()
 
-    def test_login_picker_and_default_alias(self):
-        for selection in ("0", "local"):
-            term = Terminal(self.cwd, self.env, argv0="-pxsh")
-            self.addCleanup(term.close)
-            term.expect("选择目标.*> ")
+    def test_no_default_starts_local_without_prompt(self):
+        for argv0, args in (("-pxsh", ()), (None, ("--login",)), (None, ()),
+                            (None, ("enter",)), (None, ("use", "--path"))):
+            with self.subTest(argv0=argv0, args=args):
+                term = Terminal(self.cwd, self.env, *args, argv0=argv0)
+                self.addCleanup(term.close)
+                term.expect(r"\[pxsh \w+\] local\b")
+                term.check_shell("")
+                term.finish()
+
+    def test_switch_picker_from_local(self):
+        term = Terminal(self.cwd, self.env, argv0="-pxsh")
+        self.addCleanup(term.close)
+        term.expect(r"\[pxsh \w+\] local\b")
+        for selection, host in (("1", "dev"), ("0", "local"), ("gpu", "gpu"), ("local", "local")):
+            term.control("switch", "选择目标.*> ")
             term.send(selection + "\r")
-            term.expect(r"\[pxsh \w+\] local\b")
-            term.check_shell("")
-            term.finish()
+            term.expect(rf"\[pxsh \w+\] {host}\b")
+            term.check_shell("" if host == "local" else host)
+        term.finish()
+
+    def test_noninteractive_use_still_requires_target(self):
+        self.cli("use", "--path", stdin=b"touch unexpected\n", code=125)
+        self.assertFalse((self.cwd / "unexpected").exists())
+
+    def test_login_default_alias(self):
         (self.root / "home/.ssh/config").write_text("Host gpu\nHost dev pxsh-default\n")
         term = Terminal(self.cwd, self.env, argv0="-pxsh")
         self.addCleanup(term.close)
