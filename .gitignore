@@ -1,0 +1,7 @@
+# Local builds and release packaging
+/pxsh
+/SHA256SUMS
+/pxsh-*.tar.gz
+/tests/*.test
+__pycache__/
+*.py[cod]
