@@ -56,6 +56,8 @@ else:
     for line in sys.stdin:
         if line.strip() == "quit":
             break
+        if line.startswith("task "):
+            os.environ["TASK_ID"] = line.split()[1]
         probe()
 '''
 
@@ -104,6 +106,11 @@ class Terminal:
         # 回显包含 %s 和变量名，只有真正执行结果才能满足正则。
         self.send("printf 'SHELL=%s!\\n' \"$TEST_HOST\"\r")
         self.expect(f"SHELL={host}!")
+
+    def check_target(self, host, task=None, shell="bash"):
+        prefix = "" if task is None else f"TASK_ID={task} "
+        self.send(prefix + shell + " -c 'echo TARGET=${TEST_HOST:-local}!'\r")
+        self.expect(f"TARGET={host}!")
 
     def finish(self):
         self.control("exit")
@@ -392,6 +399,159 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.expect("ABS=dev!")
         term.send("exit\r")
         term.wait_exit()
+
+    def test_scope_bindings_and_default(self):
+        term, sid = self.use("--path")
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        for task in (None, ""):
+            term.check_target("dev", task)
+        # 同一个值并发首次使用时只分配一个编号。
+        term.send("for i in 1 2 3 4; do TASK_ID=alpha bash -c 'echo TARGET=$TEST_HOST!' & done; wait\r")
+        for _ in range(4):
+            term.expect("TARGET=dev!")
+        term.check_target("dev", "beta")
+        term.control("status", r"@0\s+default\s+dev")
+        term.expect(r"@1\s+alpha\s+dev")
+        term.expect(r"@2\s+beta\s+dev")
+        term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        term.control("switch local", rf"\[pxsh {sid}\] local\b")
+        term.check_target("gpu", "alpha")
+        term.check_target("dev", "beta")
+        for task in (None, "", "gamma"):
+            term.check_target("local", task)
+        term.control("switch @1 -", r"@1\s+alpha\s+dev")
+        term.check_target("dev", "alpha")
+        term.control("switch @0 gpu")
+        term.check_target("gpu")
+        term.check_target("local", "gamma")
+        term.control("scope off")
+        term.check_target("gpu", "alpha")
+        self.cli("switch", sid, "dev")
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        term.check_target("dev", "gamma")
+        term.finish()
+
+    def test_scope_picker_and_terminal_isolation(self):
+        a, sid = self.use("--path")
+        b, _ = self.use("--path")
+        for term in (a, b):
+            term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+            term.check_target("dev", "alpha")
+        a.control("switch", "选择会话.*> ")
+        a.send("1\r")
+        a.expect("选择目标.*> ")
+        a.send("2\r")
+        a.expect(r"@1\s+alpha\s+gpu")
+        self.cli("switch", sid, "local", code=125)
+        self.cli("switch", sid, "@1", "local", code=125)
+        self.cli("switch", sid, "--id", "alpha", "local", code=125)
+        a.control("switch @99 local", "pxsh:")
+        a.control("scope BAD-NAME", "pxsh:")
+        a.control("switch @1 offline", "switch failed:.*offline")
+        a.control("scope", r"Scope\s+TASK_ID")
+        a.check_target("gpu", "alpha")
+        a.check_target("dev")
+        b.check_target("dev", "alpha")
+        a.finish()
+        b.finish()
+
+    def test_scope_absolute_bash(self):
+        self.strict_or_skip()
+        term, _ = self.use()
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        term.check_target("dev", "alpha", "/bin/bash")
+        term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
+        term.check_target("gpu", "alpha", "/bin/bash")
+        term.check_target("dev", "beta", "/bin/bash")
+        term.finish()
+
+    def test_scope_at_service_start(self):
+        cfg = self.root / "home/.ssh/config"
+        term = Terminal(self.cwd, self.env, "--scope", "TASK_ID", "-F", str(cfg),
+                        "run", "--path", "dev", "--", "pxsh-probe")
+        self.addCleanup(term.close)
+        pid = term.expect(r"READY=(\d+)!").group(1).decode()
+
+        def task(name, host):
+            term.send(f"task {name}\r")
+            term.expect(f"PROBE={pid}@{host}!")
+
+        task("alpha", "dev")
+        task("beta", "dev")
+        term.control("scopes", r"@2\s+beta\s+dev")
+        term.control("switch @1", "选择目标.*> ")
+        term.send("gpu\r")
+        term.expect(r"@1\s+alpha\s+gpu")
+        task("alpha", "gpu")
+        task("beta", "dev")
+        term.control("scope OTHER_ID", r"Scope\s+OTHER_ID")
+        term.control("switch @1 local", "pxsh:")
+        task("alpha", "dev")
+        term.send("quit\r")
+        term.wait_exit()
+        self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
+
+    def test_scope_headless_service(self):
+        proc = subprocess.Popen(
+            [BINARY, "--scope", "TASK_ID", "run", "--path", "dev", "--", "pxsh-probe"],
+            cwd=self.cwd, env=self.env, start_new_session=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.communicate, timeout=6)
+        self.addCleanup(proc.kill)
+
+        def reply():
+            self.assertTrue(select.select([proc.stdout], [], [], 6)[0], "Agent 响应超时")
+            return os.read(proc.stdout.fileno(), 1024)
+
+        ready = reply()
+        match = re.fullmatch(rb"READY=(\d+)!\n", ready)
+        self.assertIsNotNone(match, ready)
+        pid = match.group(1).decode()
+
+        def task(name, host):
+            proc.stdin.write(f"task {name}\n".encode())
+            proc.stdin.flush()
+            self.assertEqual(reply(), f"PROBE={pid}@{host}!\n".encode())
+
+        sessions = self.cli("sessions").stdout.decode()
+        self.assertRegex(sessions, r"^\w+\s+dev\s+service\s+TASK_ID\s*$")
+        sid = sessions.split()[0]
+        task("alpha", "dev")
+        status = self.cli("status", sid).stdout
+        for row in (rb"Scope\s+TASK_ID", rb"@0\s+default\s+dev", rb"@1\s+alpha\s+dev"):
+            self.assertRegex(status, row)
+        self.cli("switch", sid, "@1", "gpu")
+        self.cli("switch", sid, "@0", "local")
+        task("alpha", "gpu")
+        task("beta", "local")
+
+        before = self.cli("status", sid).stdout
+        for args in [("dev",), ("@99", "dev"), ("@1", "offline"), ("--id", "new", "offline")]:
+            self.cli("switch", sid, *args, code=125)
+            self.assertEqual(self.cli("status", sid).stdout, before)
+        self.cli("switch", sid, "@1", "-")
+        task("alpha", "dev")
+        self.cli("switch", sid, "--id", "future", "gpu")
+        self.assertRegex(self.cli("status", sid).stdout, rb"@3\s+future\s+gpu")
+        task("future", "gpu")
+        task("beta", "local")
+        out, err = proc.communicate(b"quit\n", timeout=6)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"")
+        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+
+    def test_scope_invalid_arguments(self):
+        for args in [("--scope",), ("--scope", "9ID", "use", "--path", "dev"),
+                     ("--scope", "KEY", "exec", "dev", "echo unexpected")]:
+            self.cli(*args, code=125)
+        term, _ = self.use("--path")
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        term.send("TASK_ID='bad value' bash -c 'echo TARGET=$TEST_HOST!' || echo RESULT=$?!\r")
+        term.expect("RESULT=125!")
+        term.check_target("dev", "first")
+        term.control("status", r"@1\s+first\s+dev")
+        term.finish()
 
     def test_independent_terminals(self):
         a = self.enter("dev")

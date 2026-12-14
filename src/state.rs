@@ -15,6 +15,13 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 7 && id.starts_with('s') && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+pub fn session_dir(id: &str) -> Result<PathBuf, String> {
+    if !valid_id(id) {
+        return Err("无效的会话编号".into());
+    }
+    Ok(runtime_root()?.join(id))
+}
+
 fn private_dir(dir: &Path) -> bool {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -132,20 +139,170 @@ impl Drop for Runtime {
     }
 }
 
-pub struct State {
-    pub file: String,
+pub struct Route {
+    pub value: String,
     pub current: String,
     pub previous: String,
 }
 
-// 只记录配置路径和前后两个目标，不写入命令或环境变量。
+pub struct State {
+    pub file: String,
+    pub scope: String,
+    pub service: bool,
+    // @0 is always the terminal default. Other indices are assigned on first use.
+    pub routes: Vec<Route>,
+}
+
 const MAX_STATE: usize = 1024 * 1024;
+const MAX_SCOPES: usize = 1024;
 // 旧会话中的 local 是 SSH 别名，不能被新版转发器解释为本机。
 const FORMAT: &str = "pxsh/2\n";
+const SCOPED: &str = "pxsh/3\n";
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "off"
+        && name.len() <= 128
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
+}
+
+fn valid_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
 
 impl State {
-    fn valid_targets(&self) -> bool {
-        hosts::valid(&self.current) && (self.previous.is_empty() || hosts::valid(&self.previous))
+    pub fn new(file: String, current: String) -> Self {
+        Self {
+            file,
+            scope: String::new(),
+            service: false,
+            routes: vec![Route {
+                value: "default".into(),
+                current,
+                previous: String::new(),
+            }],
+        }
+    }
+
+    pub fn configure(&mut self, name: &str) -> Result<(), String> {
+        let name = match name {
+            "off" => "",
+            s if valid_name(s) => s,
+            _ => return Err("scope 需要有效的环境变量名".into()),
+        };
+        if name != self.scope {
+            self.scope = name.into();
+            self.routes.truncate(1);
+        }
+        Ok(())
+    }
+
+    pub fn set_scope(dir: &Path, name: &str) -> Result<Self, String> {
+        let _guard = update_lock(dir)?;
+        let mut state = Self::load(dir)?;
+        state.configure(name)?;
+        state.save(dir)?;
+        Ok(state)
+    }
+
+    pub fn describe(&self) -> String {
+        use std::fmt::Write;
+        if self.scope.is_empty() {
+            return "Scope  off".into();
+        }
+        let mut text = format!("Scope  {}", self.scope);
+        for (id, route) in self.routes.iter().enumerate() {
+            let _ = write!(text, "\n@{id}  {}  {}", route.value, route.current);
+        }
+        text
+    }
+
+    fn find(&self, value: &str) -> Option<usize> {
+        self.routes[1..]
+            .iter()
+            .position(|r| r.value == value)
+            .map(|i| i + 1)
+    }
+
+    // Only call under update_lock. A named service route can be assigned
+    // before the client sends its first Bash command.
+    pub fn register(&mut self, value: &str) -> Result<usize, String> {
+        if let Some(id) = self.find(value) {
+            return Ok(id);
+        }
+        if !valid_value(value) {
+            return Err("scope 标识须为不含空白和控制字符的 UTF-8，最长 256 字节".into());
+        }
+        let id = self.routes.len();
+        if id > MAX_SCOPES {
+            return Err("会话标识数量已达上限".into());
+        }
+        self.routes.push(Route {
+            value: value.into(),
+            current: self.routes[0].current.clone(),
+            previous: String::new(),
+        });
+        Ok(id)
+    }
+
+    fn value(&self) -> Result<Option<String>, String> {
+        if self.scope.is_empty() {
+            return Ok(None);
+        }
+        let Some(value) = env::var_os(&self.scope).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        value
+            .into_string()
+            .map(Some)
+            .map_err(|_| "scope 标识需要 UTF-8".into())
+    }
+
+    pub fn destination(dir: &Path) -> Result<(String, String), String> {
+        // Known IDs never wait for a switch or an SSH probe. Re-read both the
+        // variable name and the table under the lock before assigning an ID.
+        let mut state = Self::load(dir)?;
+        let Some(value) = state.value()? else {
+            return Ok((state.file, state.routes.swap_remove(0).current));
+        };
+        if let Some(id) = state.find(&value) {
+            return Ok((state.file, state.routes.swap_remove(id).current));
+        }
+        let _guard = update_lock(dir)?;
+        state = Self::load(dir)?;
+        let before = state.routes.len();
+        let id = match state.value()? {
+            Some(value) => state.register(&value)?,
+            None => 0,
+        };
+        if state.routes.len() != before {
+            state.save(dir)?;
+        }
+        Ok((state.file, state.routes.swap_remove(id).current))
+    }
+
+    fn valid(&self) -> bool {
+        !self.routes.is_empty()
+            && self.routes.len() <= MAX_SCOPES + 1
+            && (if self.scope.is_empty() {
+                self.routes.len() == 1
+            } else {
+                valid_name(&self.scope)
+            })
+            && self.routes.iter().all(|r| {
+                valid_value(&r.value)
+                    && hosts::valid(&r.current)
+                    && (r.previous.is_empty() || hosts::valid(&r.previous))
+            })
     }
 
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -168,17 +325,36 @@ impl State {
         if data.len() > MAX_STATE || data.contains(['\0', '\r']) {
             return Err("会话记录无效".into());
         }
+        let scoped = data.starts_with(SCOPED);
         let mut fields = data
-            .strip_prefix(FORMAT)
+            .strip_prefix(if scoped { SCOPED } else { FORMAT })
             .ok_or("会话版本不兼容，请退出旧会话后重新启动 pxsh")?
             .split_terminator('\n');
-        let mut next = || fields.next().map(str::to_owned).ok_or("会话记录不完整");
-        let state = Self {
-            file: next()?,
-            current: next()?,
-            previous: next()?,
-        };
-        if !state.valid_targets() || fields.next().is_some() {
+        let mut next = || fields.next().ok_or("会话记录不完整");
+        let mut state = State::new(next()?.into(), next()?.into());
+        state.routes[0].previous = next()?.into();
+        if scoped {
+            state.scope = next()?.into();
+            if state.scope.is_empty() {
+                return Err("会话记录无效".into());
+            }
+            state.service = match next()? {
+                "service" => true,
+                "tty" => false,
+                _ => return Err("会话记录无效".into()),
+            };
+            while let Ok(value) = next() {
+                if state.routes.len() > MAX_SCOPES {
+                    return Err("会话记录无效".into());
+                }
+                state.routes.push(Route {
+                    value: value.into(),
+                    current: next()?.into(),
+                    previous: next()?.into(),
+                });
+            }
+        }
+        if !state.valid() || fields.next().is_some() {
             return Err("会话记录无效".into());
         }
         Ok(state)
@@ -186,16 +362,29 @@ impl State {
 
     // 仅在新会话初始化或持有 update_lock 时调用。读者只会看到完整的快照。
     pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let mut data = String::with_capacity(256);
-        data.push_str(FORMAT);
-        for field in [&self.file, &self.current, &self.previous] {
-            if field.contains(['\0', '\r', '\n']) {
-                return Err("会话配置含无效字符".into());
-            }
-            data.push_str(field);
-            data.push('\n');
+        if !self.valid() || self.file.contains(['\0', '\r', '\n']) {
+            return Err("会话配置含无效字符".into());
         }
-        if !self.valid_targets() || data.len() > MAX_STATE {
+        let scoped = !self.scope.is_empty();
+        let mut data = String::with_capacity(256);
+        data.push_str(if scoped { SCOPED } else { FORMAT });
+        let mut line = |s: &str| {
+            data.push_str(s);
+            data.push('\n');
+        };
+        line(&self.file);
+        line(&self.routes[0].current);
+        line(&self.routes[0].previous);
+        if scoped {
+            line(&self.scope);
+            line(if self.service { "service" } else { "tty" });
+            for r in &self.routes[1..] {
+                line(&r.value);
+                line(&r.current);
+                line(&r.previous);
+            }
+        }
+        if data.len() > MAX_STATE {
             return Err("会话记录无效".into());
         }
         let tmp = dir.join("state.new");
@@ -218,35 +407,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_service_roundtrip() {
+        let runtime = Runtime::create(&env::temp_dir()).unwrap();
+        let mut state = State::new(String::new(), "dev".into());
+        state.configure("_TASK_2").unwrap();
+        state.service = true;
+        assert_eq!(state.register("default").unwrap(), 1);
+        assert_eq!(state.register("default").unwrap(), 1);
+        assert_eq!(state.register("对话2").unwrap(), 2);
+        for invalid in ["", "a\tb", "a\x1b[0m", "a\u{202e}b", &"x".repeat(257)] {
+            assert!(state.register(invalid).is_err());
+        }
+        state.routes[2].previous = "local".into();
+        state.save(&runtime.dir).unwrap();
+        let saved = State::load(&runtime.dir).unwrap();
+        assert!(saved.service);
+        assert_eq!(
+            saved.describe(),
+            "Scope  _TASK_2\n@0  default  dev\n@1  default  dev\n@2  对话2  dev"
+        );
+        assert_eq!(saved.routes[2].previous, "local");
+    }
+
+    #[test]
     fn session_lifecycle() {
         let run = Runtime::create(&env::temp_dir()).unwrap();
         let dir = run.dir.clone();
         assert!(valid_id(&run.id));
         assert!(!valid_id("s123/45"));
-        let mut state = State {
-            file: "/配置/ssh config".into(),
-            current: "dev".into(),
-            previous: String::new(),
-        };
+        let mut state = State::new("/配置/ssh config".into(), "dev".into());
         state.save(&dir).unwrap();
         let path = dir.join("state");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "pxsh/2\n/配置/ssh config\ndev\n\n"
         );
-        assert_eq!(State::load(&dir).unwrap().current, state.current);
-        state.previous = "test".into();
+        assert_eq!(State::load(&dir).unwrap().routes[0].current, "dev");
+        state.routes[0].previous = "test".into();
         state.save(&dir).unwrap();
-        assert_eq!(State::load(&dir).unwrap().previous, state.previous);
-        state.current.push('\n');
+        assert_eq!(State::load(&dir).unwrap().routes[0].previous, "test");
+        state.routes[0].current.push('\n');
         assert!(state.save(&dir).is_err());
-        assert_eq!(State::load(&dir).unwrap().current, "dev");
+        assert_eq!(State::load(&dir).unwrap().routes[0].current, "dev");
         for invalid in [
             "foo\nbar\n",
             "/config\ndev\nbash\n/a b\n\n\n\n",
             "\nlocal\n\n",
             "pxsh/2\n\ndev\n-o\n",
             "pxsh/2\n\ninvalid host\n\n",
+            "pxsh/3\n\ndev\n\n\n",
+            "pxsh/3\n\ndev\n\n9ID\ntty\n",
+            "pxsh/3\n\ndev\n\nID\nbad\n",
+            "pxsh/3\n\ndev\n\nID\ntty\nalpha\nlocal\n",
+            "pxsh/3\n\ndev\n\nID\nservice\na\x1bb\nlocal\n\n",
+            "pxsh/3\n\ndev\n\nID\ntty\nalpha\nlocal\n-o\n",
         ] {
             fs::write(&path, invalid).unwrap();
             assert!(State::load(&dir).is_err());

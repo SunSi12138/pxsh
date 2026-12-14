@@ -31,13 +31,18 @@ const HELP: &str = r#"Linux SSH 会话切换
   pxsh run [--path] HOST -- PROGRAM [ARGS...]
                                           本地启动程序，后续 Bash 调用走 SSH
   pxsh sessions                           查看活动会话
-  pxsh switch SESSION HOST                从另一终端切换，用 - 返回上一目标
+  pxsh switch SESSION HOST                未启用 scope 时可从另一终端切换
+  pxsh status SESSION                     查看无终端服务的对话编号和目标
+  pxsh switch SESSION @1 HOST             按编号切换服务中的对话，@0 表示默认目标
+  pxsh switch SESSION --id VALUE HOST     按标识切换或预先分配目标
   pxsh doctor                             检查严格模式与终端依赖，不连接远端
 
 交互启动时若未配置默认目标，直接进入 local。按 Ctrl+] 输入 switch 选择环境。
 enter 和 use 省略 HOST 时优先使用 PXSH_DEFAULT。-F FILE 指定 OpenSSH 配置。
 enter 沿用 SSH 登录配置，exec 把命令原样交给 SSH。exit 退出当前终端。
 按 Ctrl+] 打开控制栏，支持 switch local、switch HOST、switch -、local PROGRAM、exit。
+在命令前加 --scope NAME 或在控制栏输入 scope NAME，按环境变量值区分 Bash 调用。
+status 查看编号，switch @1 HOST 切换，scope off 关闭。例 pxsh --scope TASK_ID use dev。
 默认用私有挂载转发 Bash。--path 仅覆盖 PATH 与 SHELL，绝对路径仍在本机。
 本地程序的直接文件操作及其他进程调用仍在本机。"#;
 
@@ -118,8 +123,8 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
     let dir = env::var_os("PXSH_SESSION_DIR")
         .map(PathBuf::from)
         .ok_or("没有活动会话，拒绝在本机执行")?;
-    let state = State::load(&dir)?;
-    if state.current == LOCAL {
+    let (file, target) = State::destination(&dir)?;
+    if target == LOCAL {
         let mut bash = platform::native_bash(Some(&dir), login)?;
         return Err(format!("无法启动本地 Bash: {}", bash.args(args).exec()));
     }
@@ -128,7 +133,7 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
         args.insert(0, "-l".into());
     }
     let (line, tty) = remote::bash(&args)?;
-    let mut cmd = ssh(&state.file, &state.current, Some((&line, tty)));
+    let mut cmd = ssh(&file, &target, Some((&line, tty)));
     // Keep the session shim out of OpenSSH's local helpers.
     if let Some(path) = env::var_os("PATH") {
         let bin = dir.join("bin");
@@ -162,25 +167,42 @@ fn output(msg: fmt::Arguments<'_>) -> Result<(), String> {
 
 fn cli(mut args: &[String]) -> Result<i32, String> {
     let mut file = String::new();
-    if matches!(args,[flag] if flag=="-F") {
-        return Err("请在 -F 后指定配置文件".into());
-    }
-    if let [flag, path, rest @ ..] = args {
-        if flag == "-F" {
-            let p = std::path::absolute(path).map_err(|e| e.to_string())?;
-            if !p.is_file() {
-                return Err(format!("找不到 SSH 配置 {path}"));
+    let mut scope = None;
+    while let Some((flag, rest)) = args.split_first() {
+        match flag.as_str() {
+            "-F" => {
+                let (path, tail) = rest.split_first().ok_or("请在 -F 后指定配置文件")?;
+                let p = std::path::absolute(path).map_err(|e| e.to_string())?;
+                if !p.is_file() {
+                    return Err(format!("找不到 SSH 配置 {path}"));
+                }
+                file = p
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "SSH 配置路径需要 UTF-8")?;
+                args = tail;
             }
-            file = p
-                .into_os_string()
-                .into_string()
-                .map_err(|_| "SSH 配置路径需要 UTF-8")?;
-            args = rest;
+            "--scope" => {
+                let (name, tail) = rest.split_first().ok_or("请在 --scope 后指定环境变量名")?;
+                if scope.replace(name.as_str()).is_some() {
+                    return Err("请只指定一次 --scope".into());
+                }
+                args = tail;
+            }
+            _ => break,
         }
     }
     let (cmd, rest) = args
         .split_first()
         .map_or(("enter", &[][..]), |(c, r)| (c.as_str(), r));
+    if scope.is_some()
+        && matches!(
+            cmd,
+            "list" | "sessions" | "status" | "switch" | "exec" | "doctor"
+        )
+    {
+        return Err("--scope 仅用于启动会话".into());
+    }
     match cmd {
         "--help" | "-h" | "help" => output(format_args!("{VERSION}  ·  {HELP}\n"))?,
         "--version" => output(format_args!("{VERSION}\n"))?,
@@ -197,7 +219,12 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                     continue;
                 };
                 if let Ok(state) = State::load(&entry.path()) {
-                    output(format_args!("{id}  {}\n", state.current))?;
+                    let host = &state.routes[0].current;
+                    if state.service {
+                        output(format_args!("{id}  {host}  service  {}\n", state.scope))?;
+                    } else {
+                        output(format_args!("{id}  {host}\n"))?;
+                    }
                     live = true;
                 }
             }
@@ -205,17 +232,21 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                 output(format_args!("没有活动会话\n"))?;
             }
         }
-        "switch" => {
-            let [id, dest] = rest else {
-                return Err("用法 pxsh switch SESSION HOST".into());
+        "status" => {
+            let [id] = rest else {
+                return Err("用法 pxsh status SESSION".into());
             };
-            if !state::valid_id(id) {
-                return Err("无效的会话编号".into());
+            let state = State::load(&state::session_dir(id)?)?;
+            if !state.service {
+                return Err(
+                    "仅可查询启用 scope 的无终端服务，交互终端请按 Ctrl+] 输入 status".into(),
+                );
             }
+            output(format_args!("[pxsh {id}] {}\n", state.describe()))?;
+        }
+        "switch" => {
             let _signals = sys::Signals::new()?;
-            let dir = state::runtime_root()?.join(id);
-            let next = session::switch(&dir, dest)?;
-            output(format_args!("[pxsh {id}] {next}\n"))?;
+            output(format_args!("{}\n", session::switch(rest)?))?;
         }
         "exec" => {
             let [host, script] = rest else {
@@ -245,7 +276,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                     [host] => Hosts::target(host)?,
                     _ => return Err("用法 pxsh use [--path] [HOST]".into()),
                 };
-                return session::run(file, target, Mode::Client(Local::Shell, path_only));
+                return session::run(file, target, Mode::Client(Local::Shell, path_only), scope);
             }
             let usage = "用法 pxsh run [--path] HOST -- PROGRAM [ARGS...]";
             let [host, sep, program @ ..] = rest else {
@@ -259,6 +290,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                 file,
                 target,
                 Mode::Client(Local::Program(program), path_only),
+                scope,
             );
         }
         _ => {
@@ -267,7 +299,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                 [h] => Hosts::target(h)?,
                 _ => return Err("用法 pxsh enter [HOST]".into()),
             };
-            return session::run(file, t, Mode::Enter);
+            return session::run(file, t, Mode::Enter, scope);
         }
     }
     Ok(0)

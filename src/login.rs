@@ -51,7 +51,8 @@ pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
         } else {
             default_host(true)
         };
-        match target.and_then(|host| session::run(String::new(), host, session::Mode::Login)) {
+        match target.and_then(|host| session::run(String::new(), host, session::Mode::Login, None))
+        {
             Ok(code @ (126 | 255)) => {
                 sys::send(2, format!("pxsh: 终端启动或连接失败 ({code})\n").as_bytes())?
             }

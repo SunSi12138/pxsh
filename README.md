@@ -118,11 +118,12 @@ chsh -s /usr/local/bin/pxsh
 
 | 控制命令 | 效果 |
 | --- | --- |
-| `switch` | 从列表选择编号或别名，`0` 表示本机 |
+| `switch` | 从主机列表选择编号或别名，主机编号 `0` 表示本机 |
 | `switch linux-b` | 切换到指定的 SSH 主机 |
 | `switch local` | 切换到本机，与 SSH 主机分别保留终端状态 |
 | `switch -` | 返回上一个目标 |
 | `list` / `status` | 查看环境列表或当前会话编号和目标 |
+| `scope` / `scope NAME` / `scope off` | 查看、启用或关闭[同一终端内的对话隔离](#同一终端内的对话隔离) |
 | `local pi` | 在登录或 `enter` 会话中，从启动 pxsh 的本地目录运行 pi，使用严格 Bash 转发 |
 | `local --path pi` | 同上，仅使用 PATH 与 SHELL 转发 |
 | `back` | 关闭控制栏 |
@@ -133,6 +134,58 @@ chsh -s /usr/local/bin/pxsh
 
 在 `use` 中可以直接启动本地程序。若已在会话内，使用控制栏切换目标。由 `run` 启动的程序退出后，pxsh 返回它的退出码。由控制栏 `local` 启动的程序退出后返回当前目标的终端。
 
+### 同一终端内的对话隔离
+
+默认情况下，所有对话共用一个目标。如果本地 Agent 启动 Bash 时会传入对话标识，可以在启动 pxsh 时指定一次变量名，也可以在运行中按 **Ctrl+]** 输入 `scope CODEX_THREAD_ID`。
+
+```sh
+pxsh --scope CODEX_THREAD_ID run linux-a -- codex --no-daemon
+```
+
+`--scope NAME` 放在 `use`、`run` 或 `enter` 前面。上例用 `--no-daemon` 让交互式 Codex 在当前会话内执行。多个客户端共用一个 Codex 服务时，请看下面的[无终端服务](#无终端服务)用法。
+
+让两个对话各调用一次 Bash，再按 **Ctrl+]** 输入 `status` 或 `scopes` 查看编号和目标。
+
+```text
+Scope  CODEX_THREAD_ID
+@0  default  linux-a
+@1  alpha  linux-a
+@2  beta  linux-a
+```
+
+- `switch @1 gpu` 只把 `alpha` 的后续 Bash 调用切到 `gpu`。`switch @1 local` 切到本机，`switch @1 -` 回到该对话的上一目标。运行中的进程不迁移。
+- `switch` 先选对话再选主机，`switch @1` 直接为该对话选主机。控制栏中的 `enter` 与 `switch` 等效。
+- `switch mac-c` 等同于 `switch @0 mac-c`，只改默认目标。变量缺失或为空时使用 `@0`。新标识在首次调用 Bash 时继承当时的默认目标，之后独立切换。
+
+重复设置同一变量会保留已有分配。更换变量名或执行 `scope off` 会清空对话分配，保留默认目标。标识会写入会话记录并显示在状态列表中，请勿选用密码、令牌等敏感变量。每个 pxsh 会话最多记录 1024 个标识，每个标识须为不含空白和控制字符的 UTF-8 文本，最长 256 字节。
+
+仅影响当前 pxsh 会话中 `use`、`run` 或控制栏 `local PROGRAM` 拦截到的 Bash 调用。直接登录的 SSH 终端和 Agent 内置的文件读写工具不按对话切换。受限环境需允许读取会话目录、首次登记标识时写入记录，以及访问目标 SSH 主机。
+
+### 无终端服务
+
+对 systemd 直接管理的常驻进程，在原启动命令前加上 `/绝对路径/pxsh --scope CODEX_THREAD_ID run local --`。保留原程序路径、监听地址和参数。以 systemd 用户服务为例，假设两个程序都安装在 `~/.local/bin`，原服务用 Unix 套接字监听。
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/pxsh --scope CODEX_THREAD_ID run local -- %h/.local/bin/codex app-server --listen unix://%t/codex.sock
+```
+
+让 pxsh 启动实际执行 Bash 的常驻进程。仅包装一个启动后立即退出的管理命令，或仅包装连接已有服务的客户端，都不会接管后台服务。`local` 是未分配对话的默认目标，可换成 SSH 别名。已运行的服务需要重启才能应用新的启动命令。
+
+当标准流不全是终端且启用 `--scope` 时，`pxsh sessions` 会标出 `service` 和变量名。同一用户可从其他终端操作，服务和管理命令需要使用同一个运行目录。把示例中的 `sAb1234` 换成实际编号。
+
+```sh
+pxsh sessions
+pxsh status sAb1234
+pxsh switch sAb1234 @1 linux-a
+pxsh switch sAb1234 @2 win-b
+pxsh switch sAb1234 @1 -
+pxsh switch sAb1234 @0 local
+```
+
+如果已知完整的对话标识，可在首次调用 Bash **之前**执行 `pxsh switch sAb1234 --id 对话标识 linux-a`。否则首次 Bash 会在当时的默认目标执行。切换失败不改动已有分配。服务重启后会话编号和分配都会重置。主机分配只用于选择执行目标，同一用户下的进程仍可访问会话记录。
+
 ## 4. 两个本地 Agent 同时工作
 
 在两个 Linux 终端分别运行以下命令，程序名可换成已安装的本地 CLI。
@@ -142,7 +195,7 @@ pxsh run linux-a -- pi
 pxsh run mac-c -- codex
 ```
 
-可以在各自的控制栏切换，也可以从另一个终端操作。把示例编号替换为 `pxsh sessions` 列出的实际编号。
+可以在各自的控制栏切换。交互终端启用 `scope` 后只能在自己的控制栏切换。未启用时，也可以从另一个终端操作。把示例编号替换为 `pxsh sessions` 列出的实际编号。
 
 ```sh
 pxsh sessions
@@ -153,7 +206,7 @@ pxsh switch sAb1234 -
 - 为本地程序选择远端或切换到新主机时，通过 SSH 执行 `exit 0` 检查连接。切到本机和在控制栏直接恢复已打开的交互终端无需重连。连接失败时保留旧目标，转发失败不会自动回落本地。检查不会验证远端 Bash 是否已安装。
 - 已启动的 Bash 和正在执行的任务仍属于原主机。只有新建的 Bash 使用新目标。Agent 的对话上下文不会自动改变，切换系统或项目时请提醒它。
 - 各次转发是独立执行。交互 SSH 里的 cd、export 和本地终端的工作目录不会自动传给下一次调用。要共享上下文，请在同一条命令内完成多步操作。
-- 标准流不全是终端时，`run` 和 `use` 不启用控制栏，仍支持从外部切换。
+- 标准流不全是终端时，`run` 和 `use` 不启用控制栏。已启用 `scope` 的服务从外部切换时须指定 `@编号` 或 `--id 标识`。
 
 ## 5. 工作边界
 
