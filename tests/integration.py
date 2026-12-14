@@ -492,9 +492,10 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.wait_exit()
         self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
 
-    def test_scope_headless_service(self):
+    def start_service(self, host, *program, follow=False):
+        flags = ["--follow"] if follow else []
         proc = subprocess.Popen(
-            [BINARY, "--scope", "TASK_ID", "run", "--path", "dev", "--", "pxsh-probe"],
+            [BINARY, "--scope", "TASK_ID", "run", *flags, "--path", host, "--", *program],
             cwd=self.cwd, env=self.env, start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(proc.communicate, timeout=6)
@@ -508,6 +509,14 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         match = re.fullmatch(rb"READY=(\d+)!\n", ready)
         self.assertIsNotNone(match, ready)
         pid = match.group(1).decode()
+        if follow:
+            # 等启动器退出并由 pxsh 接管子进程，避免误测启动器仍在运行的情况。
+            for _ in range(300):
+                if f"PPid:\t{proc.pid}\n" in Path(f"/proc/{pid}/status").read_text():
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("pxsh 未接管后台进程")
 
         def task(name, host):
             proc.stdin.write(f"task {name}\n".encode())
@@ -515,8 +524,17 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
             self.assertEqual(reply(), f"PROBE={pid}@{host}!\n".encode())
 
         sessions = self.cli("sessions").stdout.decode()
-        self.assertRegex(sessions, r"^\w+\s+dev\s+service\s+TASK_ID\s*$")
-        sid = sessions.split()[0]
+        self.assertRegex(sessions, rf"^\w+\s+{host}\s+service\s+TASK_ID\s*$")
+        return proc, sessions.split()[0], task
+
+    def stop_service(self, proc, sid):
+        out, err = proc.communicate(b"quit\n", timeout=6)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"")
+        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+
+    def test_scope_headless_service(self):
+        proc, sid, task = self.start_service("dev", "pxsh-probe")
         task("alpha", "dev")
         status = self.cli("status", sid).stdout
         for row in (rb"Scope\s+TASK_ID", rb"@0\s+default\s+dev", rb"@1\s+alpha\s+dev"):
@@ -536,10 +554,27 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.assertRegex(self.cli("status", sid).stdout, rb"@3\s+future\s+gpu")
         task("future", "gpu")
         task("beta", "local")
-        out, err = proc.communicate(b"quit\n", timeout=6)
-        self.assertEqual(proc.returncode, 0, err)
-        self.assertEqual(out, b"")
-        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+        self.stop_service(proc, sid)
+
+    def test_follow_detached_service(self):
+        launch = "import subprocess; subprocess.Popen(['pxsh-probe'], start_new_session=True)"
+        proc, sid, task = self.start_service("local", sys.executable, "-c", launch, follow=True)
+        task("alpha", "local")
+        self.cli("switch", sid, "--id", "alpha", "gpu")
+        self.assertRegex(self.cli("status", sid).stdout, rb"@1\s+alpha\s+gpu")
+        task("alpha", "gpu")
+        task("beta", "local")
+        self.stop_service(proc, sid)
+
+    def test_follow_launcher_exit(self):
+        for flags in (("--path",), ()):
+            with self.subTest(flags=flags):
+                if not flags:
+                    self.strict_or_skip()
+                run = ("run", "--follow", *flags, "local", "--")
+                self.cli(*run, "/bin/true", code=125)
+                self.cli(*run, "/bin/sh", "-c", "exit 42", code=42)
+                self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
 
     def test_scope_invalid_arguments(self):
         for args in [("--scope",), ("--scope", "9ID", "use", "--path", "dev"),

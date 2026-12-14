@@ -13,7 +13,8 @@ codex
 | --- | --- |
 | `pxsh --login` | 试用[登录后自动连接](#登录后自动连接)，未设置默认主机时直接进入本机 |
 | `pxsh use linux-a` | 打开本地 Bash，后续启动的 Bash 走 SSH，适合连续使用多个本地程序 |
-| `pxsh run linux-a -- codex` | 只启动一个本地程序，后续 Bash 走 SSH，程序退出时结束会话 |
+| `pxsh run linux-a -- codex --no-daemon` | 启动独立交互式 Codex，后续 Bash 走 SSH，程序退出时结束会话 |
+| `pxsh --scope CODEX_THREAD_ID run --follow local -- codex remote-control start` | 跟随后台服务，按对话选择主机，详见[无终端服务](#无终端服务) |
 | `pxsh enter linux-a` | 直接进入远端 SSH 终端，后续输入都交给远端 |
 | `pxsh exec linux-a 'hostname'` | 原样传给 SSH 执行一次，返回远端退出码 |
 
@@ -163,15 +164,26 @@ Scope  CODEX_THREAD_ID
 
 ### 无终端服务
 
-对 systemd 直接管理的常驻进程，在原启动命令前加上 `/绝对路径/pxsh --scope CODEX_THREAD_ID run local --`。保留原程序路径、监听地址和参数。以 systemd 用户服务为例，假设两个程序都安装在 `~/.local/bin`，原服务用 Unix 套接字监听。
+按服务的启动方式选择命令。
+
+- 如果 systemd 直接运行常驻程序，例如 `codex app-server`，在原命令前加 `/绝对路径/pxsh --scope CODEX_THREAD_ID run local --`，保留原程序路径、监听地址和参数。
+- 如果启动器派生后台进程后退出，例如 PID 模式的 `codex remote-control start`，用 `run --follow`。pxsh 保持在前台，接管启动器留下的后台子进程，直到最后一个后代退出。此模式不打开控制栏。启动器成功退出却没有留下存活的子进程时，pxsh 报错并返回 125。
+
+以下是第二种情形的 systemd 用户服务覆盖配置示例。假设两个程序都安装在 `~/.local/bin`，请换成实际路径。保留原服务的环境和停止命令。
 
 ```ini
 [Service]
+Type=exec
+RemainAfterExit=no
+KillMode=control-group
+SuccessExitStatus=143
 ExecStart=
-ExecStart=%h/.local/bin/pxsh --scope CODEX_THREAD_ID run local -- %h/.local/bin/codex app-server --listen unix://%t/codex.sock
+ExecStart=%h/.local/bin/pxsh --scope CODEX_THREAD_ID run --follow local -- %h/.local/bin/codex remote-control start
 ```
 
-让 pxsh 启动实际执行 Bash 的常驻进程。仅包装一个启动后立即退出的管理命令，或仅包装连接已有服务的客户端，都不会接管后台服务。`local` 是未分配对话的默认目标，可换成 SSH 别名。已运行的服务需要重启才能应用新的启动命令。
+**首次迁移要让服务从 pxsh 内全新启动。** 已经运行的更新器和服务不会被收进新会话。可在下次冷启动时让 systemd 先启动它们，避免其他客户端抢先启动。预期状态为 `active (running)`。用 `systemctl --user status` 检查 pxsh、更新器和 app-server 是否在同一服务内，再用实际对话验证。只看 pxsh 存活无法确认服务健康。单独终止 pxsh 也不会主动停止已脱离的进程，应通过服务管理器整体停止。
+
+示例保留 `local` 作为未分配对话和无标识调用的默认目标，便于更新器在本机执行维护命令。按对话单独分配远端即可。
 
 当标准流不全是终端且启用 `--scope` 时，`pxsh sessions` 会标出 `service` 和变量名。同一用户可从其他终端操作，服务和管理命令需要使用同一个运行目录。把示例中的 `sAb1234` 换成实际编号。
 

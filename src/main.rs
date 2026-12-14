@@ -28,8 +28,9 @@ const HELP: &str = r#"Linux SSH 会话切换
   pxsh use [--path] [HOST]                打开本地终端，后续 Bash 调用使用当前目标
   pxsh list                               列出本机和 SSH 配置中的具体 Host
   pxsh exec HOST 'COMMAND'                在远端执行一条命令
-  pxsh run [--path] HOST -- PROGRAM [ARGS...]
+  pxsh run [--path] [--follow] HOST -- PROGRAM [ARGS...]
                                           本地启动程序，后续 Bash 调用走 SSH
+                                          --follow 保持会话直到派生的后台进程退出
   pxsh sessions                           查看活动会话
   pxsh switch SESSION HOST                未启用 scope 时可从另一终端切换
   pxsh status SESSION                     查看无终端服务的对话编号和目标
@@ -265,8 +266,16 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
             ));
         }
         "use" | "run" => {
-            let path_only = rest.first().is_some_and(|s| s == "--path");
-            let rest = &rest[usize::from(path_only)..];
+            let (mut path_only, mut follow) = (false, false);
+            let mut rest = rest;
+            while let Some((flag, tail)) = rest.split_first() {
+                match flag.as_str() {
+                    "--path" if !path_only => path_only = true,
+                    "--follow" if cmd == "run" && !follow => follow = true,
+                    _ => break,
+                }
+                rest = tail;
+            }
             if cmd == "use" {
                 if env::var_os("PXSH_SESSION_DIR").is_some() {
                     return Err("已在 pxsh 会话中，请按 Ctrl+] 后输入 switch HOST".into());
@@ -278,7 +287,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                 };
                 return session::run(file, target, Mode::Client(Local::Shell, path_only), scope);
             }
-            let usage = "用法 pxsh run [--path] HOST -- PROGRAM [ARGS...]";
+            let usage = "用法 pxsh run [--path] [--follow] HOST -- PROGRAM [ARGS...]";
             let [host, sep, program @ ..] = rest else {
                 return Err(usage.into());
             };
@@ -286,12 +295,12 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
                 return Err(usage.into());
             }
             let target = Hosts::target(host)?;
-            return session::run(
-                file,
-                target,
-                Mode::Client(Local::Program(program), path_only),
-                scope,
-            );
+            let mode = if follow {
+                Mode::Follow(program, path_only)
+            } else {
+                Mode::Client(Local::Program(program), path_only)
+            };
+            return session::run(file, target, mode, scope);
         }
         _ => {
             let t = match if cmd == "enter" { rest } else { args } {

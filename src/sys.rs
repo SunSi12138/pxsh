@@ -195,6 +195,23 @@ pub struct Child {
     pub pty: Option<File>,
 }
 
+pub fn subreaper() -> Result<(), String> {
+    // SAFETY: PR_SET_CHILD_SUBREAPER only reads the integer flag.
+    let zero: c::c_ulong = 0;
+    if unsafe { c::prctl(c::PR_SET_CHILD_SUBREAPER, 1 as c::c_ulong, zero, zero, zero) } < 0 {
+        return Err(format!("无法跟随后台进程: {}", os_error()));
+    }
+    Ok(())
+}
+
+fn exit_code(status: i32) -> i32 {
+    if c::WIFSIGNALED(status) {
+        128 + c::WTERMSIG(status)
+    } else {
+        c::WEXITSTATUS(status)
+    }
+}
+
 impl Child {
     pub fn spawn(
         tty: Option<&Terminal>,
@@ -268,12 +285,7 @@ impl Child {
             }
             if ret > 0 {
                 self.pid = -1;
-                let code = if c::WIFSIGNALED(status) {
-                    128 + c::WTERMSIG(status)
-                } else {
-                    c::WEXITSTATUS(status)
-                };
-                return Ok(Some(code));
+                return Ok(Some(exit_code(status)));
             }
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -287,6 +299,51 @@ impl Child {
     }
     pub fn status(&mut self) -> Result<Option<i32>, String> {
         self.wait(c::WNOHANG)
+    }
+
+    // --follow is the only mode with a single launcher and no managed panes.
+    // Reap all adopted children, including replacements started by an updater.
+    pub fn follow(mut self, signals: &mut Signals) -> Result<i32, String> {
+        let mut adopted = false;
+        let mut last = 0;
+        loop {
+            let mut status = 0;
+            // SAFETY: status is writable. Only this controller waits for children.
+            let pid = unsafe { c::waitpid(-1, &mut status, c::WNOHANG) };
+            if pid > 0 {
+                let code = exit_code(status);
+                if pid == self.pid {
+                    self.pid = -1;
+                    if code != 0 {
+                        return Ok(code);
+                    }
+                } else {
+                    last = code;
+                }
+                continue;
+            }
+            if pid < 0 {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(c::EINTR) => continue,
+                    Some(c::ECHILD) if adopted => return Ok(last),
+                    Some(c::ECHILD) => {
+                        return Err(
+                            "--follow 未发现存活的后台子进程，请检查是否复用了已有服务".into()
+                        )
+                    }
+                    _ => return Err(e.to_string()),
+                }
+            }
+            // waitpid returned zero, so at least one child is still running.
+            adopted |= self.pid < 0;
+            poll(&mut [interest(signals.file.as_raw_fd())], -1)?;
+            while let Some(sig) = signals.next()? {
+                if !matches!(sig, c::SIGCHLD | c::SIGWINCH) {
+                    return Ok(128 + sig);
+                }
+            }
+        }
     }
 
     // SIGCHLD is blocked before spawning. It remains pending even if a child

@@ -21,6 +21,29 @@ fn probe(file: &str, host: &str) -> Result<(), String> {
     sys::probe(ssh(file, host, Some(("exit 0", false))))
 }
 
+fn launch(
+    runtime: &Runtime,
+    file: &str,
+    host: &str,
+    local: Local<'_>,
+    path_only: bool,
+    tty: Option<&Terminal>,
+) -> Result<Child, String> {
+    probe(file, host).map_err(|e| format!("目标不可用 {host} ({e})"))?;
+    if path_only {
+        let _ = sys::send(
+            2,
+            "pxsh: PATH 模式只转发通过 PATH 或 SHELL 调用的 Bash。\n".as_bytes(),
+        );
+    }
+    // Only --follow explicitly omits the terminal. Become a subreaper after
+    // the SSH probe so its connection helpers cannot prolong the session.
+    if tty.is_none() {
+        sys::subreaper()?;
+    }
+    Child::spawn(tty, || platform::configure_local(runtime, path_only, local))
+}
+
 enum Target<'a> {
     Terminal(usize),
     External,
@@ -269,17 +292,14 @@ impl Session {
         if matches!(local, Local::Program([])) {
             return Err("用法 local [--path] PROGRAM [args...]".into());
         }
-        probe(&self.file, &self.current)
-            .map_err(|e| format!("目标不可用 {} ({e})", self.current))?;
-        if path_only {
-            let _ = sys::send(
-                2,
-                "pxsh: PATH 模式只转发通过 PATH 或 SHELL 调用的 Bash。\n".as_bytes(),
-            );
-        }
-        let child = Child::spawn(Some(&self.tty), || {
-            platform::configure_local(&self.runtime, path_only, local)
-        })?;
+        let child = launch(
+            &self.runtime,
+            &self.file,
+            &self.current,
+            local,
+            path_only,
+            Some(&self.tty),
+        )?;
         self.panes.push(Pane::new(child, None));
         Ok(())
     }
@@ -582,6 +602,7 @@ pub enum Mode<'a> {
     Enter,
     Login,
     Client(Local<'a>, bool),
+    Follow(&'a [String], bool),
 }
 
 pub fn run(
@@ -597,9 +618,26 @@ pub fn run(
     if let Some(name) = scope {
         state.configure(name)?;
     }
+    let login = matches!(mode, Mode::Login);
+    let client = match mode {
+        Mode::Follow(program, path_only) => {
+            state.service = !state.scope.is_empty();
+            state.save(&runtime.dir)?;
+            let child = launch(
+                &runtime,
+                &file,
+                &current,
+                Local::Program(program),
+                path_only,
+                None,
+            )?;
+            return child.follow(&mut signals);
+        }
+        Mode::Client(local, path_only) => Some((local, path_only)),
+        Mode::Enter | Mode::Login => None,
+    };
     let tty = Terminal::new()?;
-    let standalone = matches!(mode, Mode::Client(..));
-    if !tty.enabled() && !standalone {
+    if !tty.enabled() && client.is_none() {
         return Err("enter 需要真实终端，非交互执行请用 pxsh exec".into());
     }
     state.service = !tty.enabled() && !state.scope.is_empty();
@@ -618,16 +656,17 @@ pub fn run(
         file,
         current: current.clone(),
         scoped: !state.scope.is_empty(),
-        standalone,
-        login: matches!(mode, Mode::Login),
+        standalone: client.is_some(),
+        login,
         editing: false,
         picker: None,
         line: Vec::new(),
         exit: None,
     };
-    match mode {
-        Mode::Client(local, path_only) => session.start_local(local, path_only)?,
-        Mode::Enter | Mode::Login => session.ensure_shell(&current)?,
+    if let Some((local, path_only)) = client {
+        session.start_local(local, path_only)?;
+    } else {
+        session.ensure_shell(&current)?;
     }
     if session.tty.enabled() {
         session.say(&format!("{}  ·  Ctrl+] 打开控制栏", session.status()));
