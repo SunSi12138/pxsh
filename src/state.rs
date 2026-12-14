@@ -11,17 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn valid_id(id: &str) -> bool {
-    id.len() == 7 && id.starts_with('s') && id.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
-pub fn session_dir(id: &str) -> Result<PathBuf, String> {
-    if !valid_id(id) {
-        return Err("无效的会话编号".into());
-    }
-    Ok(runtime_root()?.join(id))
-}
-
 fn private_dir(dir: &Path) -> bool {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -69,6 +58,39 @@ pub fn runtime_root() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub struct Selection {
+    pub dir: PathBuf,
+    pub current: bool,
+}
+
+// A local pane exposes the control directory without enabling Bash forwarding.
+// Never fall through to a different service if an inherited session has expired.
+pub fn select() -> Result<Selection, String> {
+    if let Some(path) = env::var_os("PXSH_SESSION_DIR").or_else(|| env::var_os("PXSH_CONTROL_DIR"))
+    {
+        let dir = PathBuf::from(path);
+        if !dir.is_absolute() || !dir.join("live").is_file() {
+            return Err("当前 pxsh 会话无效或已结束".into());
+        }
+        return Ok(Selection { dir, current: true });
+    }
+    let mut only = None;
+    for entry in fs::read_dir(runtime_root()?).map_err(|e| e.to_string())? {
+        let dir = entry.map_err(|e| e.to_string())?.path();
+        if !State::load(&dir).is_ok_and(|state| state.service) {
+            continue;
+        }
+        if only.is_some() {
+            return Err("存在多个后台服务，无法自动选择，请在目标会话内操作".into());
+        }
+        only = Some(dir);
+    }
+    Ok(Selection {
+        dir: only.ok_or("没有启用 scope 的后台服务，请在当前 pxsh 会话内操作")?,
+        current: false,
+    })
+}
+
 fn lock(path: &Path, wait: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -95,7 +117,6 @@ pub fn update_lock(dir: &Path) -> Result<File, String> {
 
 pub struct Runtime {
     pub dir: PathBuf,
-    pub id: String,
     _live: File,
 }
 
@@ -113,7 +134,6 @@ impl Runtime {
         }
         template.pop();
         let dir = PathBuf::from(OsString::from_vec(template));
-        let id = dir.file_name().unwrap().to_string_lossy().into_owned();
         let live = match lock(&dir.join("live"), false) {
             Ok(file) => file,
             Err(e) => {
@@ -121,11 +141,7 @@ impl Runtime {
                 return Err(e);
             }
         };
-        let runtime = Self {
-            dir,
-            id,
-            _live: live,
-        };
+        let runtime = Self { dir, _live: live };
         let bin = runtime.dir.join("bin");
         DirBuilder::new().mode(0o700).create(&bin)?;
         symlink(env::current_exe()?, bin.join("bash"))?;
@@ -254,7 +270,7 @@ impl State {
         Ok(id)
     }
 
-    fn value(&self) -> Result<Option<String>, String> {
+    pub fn value(&self) -> Result<Option<String>, String> {
         if self.scope.is_empty() {
             return Ok(None);
         }
@@ -433,8 +449,6 @@ mod tests {
     fn session_lifecycle() {
         let run = Runtime::create(&env::temp_dir()).unwrap();
         let dir = run.dir.clone();
-        assert!(valid_id(&run.id));
-        assert!(!valid_id("s123/45"));
         let mut state = State::new("/配置/ssh config".into(), "dev".into());
         state.save(&dir).unwrap();
         let path = dir.join("state");

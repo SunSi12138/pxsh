@@ -13,7 +13,7 @@ use state::State;
 use std::{
     env,
     ffi::OsString,
-    fmt, fs,
+    fmt,
     io::{self, IsTerminal},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -31,11 +31,10 @@ const HELP: &str = r#"Linux SSH 会话切换
   pxsh run [--path] [--follow] HOST -- PROGRAM [ARGS...]
                                           本地启动程序，后续 Bash 调用走 SSH
                                           --follow 保持会话直到派生的后台进程退出
-  pxsh sessions                           查看活动会话
-  pxsh switch SESSION HOST                未启用 scope 时可从另一终端切换
-  pxsh status SESSION                     查看无终端服务的对话编号和目标
-  pxsh switch SESSION @1 HOST             按编号切换服务中的对话，@0 表示默认目标
-  pxsh switch SESSION --id VALUE HOST     按标识切换或预先分配目标
+  pxsh status                             查看当前会话或后台服务的目标
+  pxsh switch HOST                        按当前会话的 scope 变量值选择对话
+  pxsh switch @1 HOST                     按编号切换对话，@0 表示默认目标
+  pxsh switch --id VALUE HOST             按标识切换或预先分配目标
   pxsh doctor                             检查严格模式与终端依赖，不连接远端
 
 交互启动时若未配置默认目标，直接进入 local。按 Ctrl+] 输入 switch 选择环境。
@@ -44,6 +43,7 @@ enter 沿用 SSH 登录配置，exec 把命令原样交给 SSH。exit 退出当�
 按 Ctrl+] 打开控制栏，支持 switch local、switch HOST、switch -、local PROGRAM、exit。
 在命令前加 --scope NAME 或在控制栏输入 scope NAME，按环境变量值区分 Bash 调用。
 status 查看编号，switch @1 HOST 切换，scope off 关闭。例 pxsh --scope TASK_ID use dev。
+status 和 switch 优先使用当前会话，在外部自动选择唯一启用 scope 的后台服务。
 默认用私有挂载转发 Bash。--path 仅覆盖 PATH 与 SHELL，绝对路径仍在本机。
 本地程序的直接文件操作及其他进程调用仍在本机。"#;
 
@@ -143,8 +143,8 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
         cmd.env("PATH", path);
     }
     let original = dir.join("original-bash");
-    cmd.env_remove("PXSH_SESSION")
-        .env_remove("PXSH_SESSION_DIR")
+    cmd.env_remove("PXSH_SESSION_DIR")
+        .env_remove("PXSH_CONTROL_DIR")
         .env(
             "SHELL",
             if platform::executable(&original) {
@@ -209,41 +209,21 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
         "--version" => output(format_args!("{VERSION}\n"))?,
         "doctor" => return Ok(i32::from(!sys::doctor()?)),
         "list" => output(format_args!("{}", inventory(&Hosts::read(&file)?, false)))?,
-        "sessions" => {
-            let mut live = false;
-            for entry in fs::read_dir(state::runtime_root()?)
-                .map_err(|e| e.to_string())?
-                .flatten()
-            {
-                let id = entry.file_name();
-                let Some(id) = id.to_str().filter(|s| state::valid_id(s)) else {
-                    continue;
-                };
-                if let Ok(state) = State::load(&entry.path()) {
-                    let host = &state.routes[0].current;
-                    if state.service {
-                        output(format_args!("{id}  {host}  service  {}\n", state.scope))?;
-                    } else {
-                        output(format_args!("{id}  {host}\n"))?;
-                    }
-                    live = true;
-                }
-            }
-            if !live {
-                output(format_args!("没有活动会话\n"))?;
-            }
-        }
+        "sessions" => return Err("请用 pxsh status 查看当前环境".into()),
         "status" => {
-            let [id] = rest else {
-                return Err("用法 pxsh status SESSION".into());
-            };
-            let state = State::load(&state::session_dir(id)?)?;
-            if !state.service {
-                return Err(
-                    "仅可查询启用 scope 的无终端服务，交互终端请按 Ctrl+] 输入 status".into(),
-                );
+            if !rest.is_empty() {
+                return Err("用法 pxsh status".into());
             }
-            output(format_args!("[pxsh {id}] {}\n", state.describe()))?;
+            let selected = state::select()?;
+            let state = State::load(&selected.dir)?;
+            if !selected.current && !state.service {
+                return Err("后台服务已结束".into());
+            }
+            if state.scope.is_empty() {
+                output(format_args!("{}\n", state.routes[0].current))?;
+            } else {
+                output(format_args!("{}\n", state.describe()))?;
+            }
         }
         "switch" => {
             let _signals = sys::Signals::new()?;
@@ -334,7 +314,7 @@ fn start() -> Result<i32, String> {
         return forward(args, login);
     }
     if login || login::shell_invocation(&args) {
-        if env::var_os("PXSH_SESSION_DIR").is_some() || env::var_os("PXSH_SESSION").is_some() {
+        if env::var_os("PXSH_SESSION_DIR").is_some() {
             return forward(args, login);
         }
         login::start(&args, login)

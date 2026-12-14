@@ -54,7 +54,7 @@ pub fn native_bash(session: Option<&Path>, login: bool) -> Result<Command, Strin
     cmd.arg0(if login { "-bash" } else { "bash" });
     if session.is_none() {
         cmd.env("SHELL", path)
-            .env_remove("PXSH_SESSION")
+            .env_remove("PXSH_CONTROL_DIR")
             .env_remove("PXSH_SESSION_DIR");
     }
     Ok(cmd)
@@ -231,7 +231,7 @@ pub fn configure_local(
         })?;
     }
     command
-        .env("PXSH_SESSION", &run.id)
+        .env_remove("PXSH_CONTROL_DIR")
         .env("PXSH_SESSION_DIR", &run.dir)
         .env("SHELL", bin.join("bash"))
         .env("PATH", path);

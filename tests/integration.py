@@ -5,6 +5,7 @@ import os
 import pty
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -146,6 +147,7 @@ class PxshTests(unittest.TestCase):
         shutil.copyfile("/bin/bash", root / "server/bash")
         (root / "server/bash").chmod(0o700)
         self.root = root
+        self.runtime = root / "rt/pxsh"
         for name, body in (("ssh", SSH), ("pxsh-probe", AGENT)):
             prog = root / "bin" / name
             prog.write_text(body, encoding="utf-8")
@@ -197,18 +199,18 @@ class PxshTests(unittest.TestCase):
             with self.subTest(argv0=argv0, args=args):
                 term = Terminal(self.cwd, self.env, *args, argv0=argv0)
                 self.addCleanup(term.close)
-                term.expect(r"\[pxsh \w+\] local\b")
+                term.expect(r"\[pxsh\] local\b")
                 term.check_shell("")
                 term.finish()
 
     def test_switch_picker_from_local(self):
         term = Terminal(self.cwd, self.env, argv0="-pxsh")
         self.addCleanup(term.close)
-        term.expect(r"\[pxsh \w+\] local\b")
+        term.expect(r"\[pxsh\] local\b")
         for selection, host in (("1", "dev"), ("0", "local"), ("gpu", "gpu"), ("local", "local")):
             term.control("switch", "选择目标.*> ")
             term.send(selection + "\r")
-            term.expect(rf"\[pxsh \w+\] {host}\b")
+            term.expect(rf"\[pxsh\] {host}\b")
             term.check_shell("" if host == "local" else host)
         term.finish()
 
@@ -261,9 +263,9 @@ class PxshTests(unittest.TestCase):
         term.expect("offline: connection failed")
         term.expect("retry.*退出> ")
         term.send("local\r")
-        term.expect(r"\[pxsh \w+\] local\b")
+        term.expect(r"\[pxsh\] local\b")
         term.check_shell("")
-        term.control("switch gpu", r"\[pxsh \w+\] gpu\b")
+        term.control("switch gpu", r"\[pxsh\] gpu\b")
         term.check_shell("gpu")
         term.finish()
 
@@ -366,13 +368,13 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
     def use(self, *flags):
         term = Terminal(self.cwd, self.env, "use", *flags, "dev")
         self.addCleanup(term.close)
-        sid = term.expect(r"\[pxsh (\w+)\] dev\b").group(1).decode()
-        term.send("pwd\r")
-        term.expect(re.escape(str(self.cwd)))
-        return term, sid
+        term.expect(r"\[pxsh\] dev\b")
+        term.send("echo LOCAL=$PWD/$PXSH_SESSION!\r")
+        term.expect("LOCAL=" + re.escape(str(self.cwd)) + "/!")
+        return term
 
     def test_use_local_shell_and_live_agent(self):
-        term, sid = self.use("--path")
+        term = self.use("--path")
         for shell in ("bash", '"$SHELL"'):
             term.send(shell + " -c 'echo TARGET=\"$TEST_HOST\"!'\r")
             term.expect("TARGET=dev!")
@@ -380,28 +382,28 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         pid = term.expect(r"READY=(\d+)!").group(1).decode()
         term.send("probe\n")
         term.expect(f"PROBE={pid}@dev!")
-        term.control("switch gpu", rf"\[pxsh {sid}\] gpu\b")
+        term.control("switch gpu", r"\[pxsh\] gpu\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@gpu!")
-        self.cli("switch", sid, "-")
+        term.control("switch -", r"\[pxsh\] dev\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@dev!")
         term.send("quit\n")
         term.expect("BACK=" + re.escape(str(self.cwd)) + "!")
         term.send("exit\r")
         term.wait_exit()
-        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+        self.assertEqual(list(self.runtime.iterdir()), [])
 
     def test_use_absolute_bash(self):
         self.strict_or_skip()
-        term, _ = self.use()
+        term = self.use()
         term.send("/bin/bash -c 'echo ABS=\"$TEST_HOST\"!'\r")
         term.expect("ABS=dev!")
         term.send("exit\r")
         term.wait_exit()
 
     def test_scope_bindings_and_default(self):
-        term, sid = self.use("--path")
+        term = self.use("--path")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         for task in (None, ""):
             term.check_target("dev", task)
@@ -415,7 +417,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.expect(r"@2\s+beta\s+dev")
         term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
-        term.control("switch local", rf"\[pxsh {sid}\] local\b")
+        term.control("switch local", r"\[pxsh\] local\b")
         term.check_target("gpu", "alpha")
         term.check_target("dev", "beta")
         for task in (None, "", "gamma"):
@@ -427,14 +429,14 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.check_target("local", "gamma")
         term.control("scope off")
         term.check_target("gpu", "alpha")
-        self.cli("switch", sid, "dev")
+        term.control("switch dev", r"\[pxsh\] dev\b")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         term.check_target("dev", "gamma")
         term.finish()
 
     def test_scope_picker_and_terminal_isolation(self):
-        a, sid = self.use("--path")
-        b, _ = self.use("--path")
+        a = self.use("--path")
+        b = self.use("--path")
         for term in (a, b):
             term.control("scope TASK_ID", r"Scope\s+TASK_ID")
             term.check_target("dev", "alpha")
@@ -443,9 +445,9 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         a.expect("选择目标.*> ")
         a.send("2\r")
         a.expect(r"@1\s+alpha\s+gpu")
-        self.cli("switch", sid, "local", code=125)
-        self.cli("switch", sid, "@1", "local", code=125)
-        self.cli("switch", sid, "--id", "alpha", "local", code=125)
+        self.cli("switch", "local", code=125)
+        self.cli("switch", "@1", "local", code=125)
+        self.cli("switch", "--id", "alpha", "local", code=125)
         a.control("switch @99 local", "pxsh:")
         a.control("scope BAD-NAME", "pxsh:")
         a.control("switch @1 offline", "switch failed:.*offline")
@@ -458,7 +460,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
 
     def test_scope_absolute_bash(self):
         self.strict_or_skip()
-        term, _ = self.use()
+        term = self.use()
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         term.check_target("dev", "alpha", "/bin/bash")
         term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
@@ -493,6 +495,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
 
     def start_service(self, host, *program, follow=False):
+        before = set(self.runtime.glob("*"))
         flags = ["--follow"] if follow else []
         proc = subprocess.Popen(
             [BINARY, "--scope", "TASK_ID", "run", *flags, "--path", host, "--", *program],
@@ -523,48 +526,124 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
             proc.stdin.flush()
             self.assertEqual(reply(), f"PROBE={pid}@{host}!\n".encode())
 
-        sessions = self.cli("sessions").stdout.decode()
-        self.assertRegex(sessions, rf"^\w+\s+{host}\s+service\s+TASK_ID\s*$")
-        return proc, sessions.split()[0], task
+        directory, = set(self.runtime.glob("*")) - before
+        return proc, directory, task
 
-    def stop_service(self, proc, sid):
+    def stop_service(self, proc, directory):
         out, err = proc.communicate(b"quit\n", timeout=6)
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(out, b"")
-        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+        self.assertFalse(directory.exists())
 
     def test_scope_headless_service(self):
-        proc, sid, task = self.start_service("dev", "pxsh-probe")
+        proc, directory, task = self.start_service("dev", "pxsh-probe")
         task("alpha", "dev")
-        status = self.cli("status", sid).stdout
+        status = self.cli("status").stdout
+        self.assertTrue(status.startswith(b"Scope  TASK_ID\n"))
+        for args in [("sessions",), ("status", "sAb1234"), ("switch", "sAb1234", "gpu"),
+                     ("switch", "sAb1234", "@1", "gpu"), ("switch", "sAb1234", "--id", "alpha", "gpu")]:
+            self.cli(*args, code=125)
         for row in (rb"Scope\s+TASK_ID", rb"@0\s+default\s+dev", rb"@1\s+alpha\s+dev"):
             self.assertRegex(status, row)
-        self.cli("switch", sid, "@1", "gpu")
-        self.cli("switch", sid, "@0", "local")
+        self.cli("switch", "@1", "gpu")
+        self.cli("switch", "@0", "local")
         task("alpha", "gpu")
         task("beta", "local")
 
-        before = self.cli("status", sid).stdout
+        before = self.cli("status").stdout
         for args in [("dev",), ("@99", "dev"), ("@1", "offline"), ("--id", "new", "offline")]:
-            self.cli("switch", sid, *args, code=125)
-            self.assertEqual(self.cli("status", sid).stdout, before)
-        self.cli("switch", sid, "@1", "-")
+            self.cli("switch", *args, code=125)
+            self.assertEqual(self.cli("status").stdout, before)
+        self.cli("switch", "@1", "-")
         task("alpha", "dev")
-        self.cli("switch", sid, "--id", "future", "gpu")
-        self.assertRegex(self.cli("status", sid).stdout, rb"@3\s+future\s+gpu")
+        self.cli("switch", "--id", "future", "gpu")
+        self.assertRegex(self.cli("status").stdout, rb"@3\s+future\s+gpu")
         task("future", "gpu")
         task("beta", "local")
-        self.stop_service(proc, sid)
+        self.stop_service(proc, directory)
+
+    def test_auto_service_and_current_terminal(self):
+        term = self.use("--path")
+        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        self.cli("status", code=125)
+        self.cli("switch", "@0", "gpu", code=125)
+        proc, directory, task = self.start_service("local", "pxsh-probe")
+        task("alpha", "local")
+        status = self.cli("status").stdout
+        self.assertRegex(status, rb"@1\s+alpha\s+local")
+        self.assertNotIn(directory.name.encode(), status)
+        self.cli("switch", "@0", "gpu")
+        task("other", "gpu")
+
+        # 同名标识、同一编号，当前终端仍优先于唯一的后台服务。
+        binary = shlex.quote(str(BINARY))
+        term.send(f"TASK_ID=alpha {binary} switch gpu; echo RESULT=$?!\r")
+        term.expect("RESULT=0!")
+        term.check_target("gpu", "alpha")
+        term.check_target("dev")
+        term.send(f"{binary} status\r")
+        term.expect(r"@1\s+alpha\s+gpu")
+        term.send(f"{binary} switch @1 dev; echo RESULT=$?!\r")
+        term.expect("RESULT=0!")
+        term.check_target("dev", "alpha")
+        task("alpha", "local")
+        term.finish()
+        self.stop_service(proc, directory)
+
+    def test_ambiguous_services_do_not_switch(self):
+        a, first, task_a = self.start_service("dev", "pxsh-probe")
+        b, second, task_b = self.start_service("dev", "pxsh-probe")
+        task_a("alpha", "dev")
+        task_b("alpha", "dev")
+        for args in [("status",), ("switch", "@1", "gpu"), ("switch", "--id", "alpha", "gpu")]:
+            error = self.cli(*args, code=125).stderr
+            for directory in (first, second):
+                self.assertNotIn(directory.name.encode(), error)
+        task_a("alpha", "dev")
+        task_b("alpha", "dev")
+        self.stop_service(b, second)
+        self.cli("switch", "@1", "local")
+        task_a("alpha", "local")
+        self.stop_service(a, first)
+
+    def test_stale_session_never_selects_another_service(self):
+        proc, directory, task = self.start_service("dev", "pxsh-probe")
+        task("alpha", "dev")
+        term = self.use("--path")
+        expired, = set(self.runtime.iterdir()) - {directory}
+        term.finish()
+        self.env["PXSH_SESSION_DIR"] = str(expired)
+        self.cli("status", code=125)
+        self.cli("switch", "@1", "gpu", code=125)
+        task("alpha", "dev")
+        self.stop_service(proc, directory)
+
+    def test_auto_service_uses_scope_value_without_registering_on_status(self):
+        proc, directory, task = self.start_service("local", "pxsh-probe")
+        # 崩溃留下的状态文件没有活动锁，不应作为第二个服务。
+        stale = self.runtime / "stale"
+        stale.mkdir(mode=0o700)
+        (stale / "live").touch()
+        shutil.copyfile(directory / "state", stale / "state")
+        self.env["TASK_ID"] = "alpha"
+        self.assertNotIn(b"alpha", self.cli("status").stdout)
+        self.assertEqual(self.cli("switch", "gpu").stdout, b"@1  alpha  gpu\n")
+        task("alpha", "gpu")
+        task("beta", "local")
+        self.cli("switch", "-")
+        task("alpha", "local")
+        self.stop_service(proc, directory)
+        self.cli("status", code=125)
 
     def test_follow_detached_service(self):
         launch = "import subprocess; subprocess.Popen(['pxsh-probe'], start_new_session=True)"
-        proc, sid, task = self.start_service("local", sys.executable, "-c", launch, follow=True)
+        proc, directory, task = self.start_service("local", sys.executable, "-c", launch, follow=True)
         task("alpha", "local")
-        self.cli("switch", sid, "--id", "alpha", "gpu")
-        self.assertRegex(self.cli("status", sid).stdout, rb"@1\s+alpha\s+gpu")
+        self.cli("switch", "--id", "alpha", "gpu")
+        self.assertRegex(self.cli("status").stdout, rb"@1\s+alpha\s+gpu")
         task("alpha", "gpu")
         task("beta", "local")
-        self.stop_service(proc, sid)
+        self.stop_service(proc, directory)
 
     def test_follow_launcher_exit(self):
         for flags in (("--path",), ()):
@@ -580,7 +659,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         for args in [("--scope",), ("--scope", "9ID", "use", "--path", "dev"),
                      ("--scope", "KEY", "exec", "dev", "echo unexpected")]:
             self.cli(*args, code=125)
-        term, _ = self.use("--path")
+        term = self.use("--path")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         term.send("TASK_ID='bad value' bash -c 'echo TARGET=$TEST_HOST!' || echo RESULT=$?!\r")
         term.expect("RESULT=125!")
@@ -595,9 +674,9 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         a.send("printf 'LITERAL=%s!\\n' 'switch gpu'\r")
         a.expect("LITERAL=switch gpu!")
         a.check_shell("dev")
-        a.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        a.control("switch gpu", r"\[pxsh\] gpu\b")
         a.check_shell("gpu")
-        a.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        a.control("switch -", r"\[pxsh\] dev\b")
         a.check_shell("dev")
         b.check_shell("gpu")
         a.finish()
@@ -624,7 +703,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.assertFalse((self.root/"rt/pxsh").stat().st_mode & 0o077)
         self.assertEqual(list((self.root/"rt/pxsh").iterdir()), [])
 
-    def test_strict_live_agent_and_external_switch(self):
+    def test_strict_live_agent_switch(self):
         self.strict_or_skip()
         agent = self.root / "bin/pxsh-probe"
         agent.write_text(AGENT.replace('["bash",', '["/bin/bash",'))
@@ -633,23 +712,21 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         pid = term.expect(r"READY=(\d+)!").group(1).decode()
         term.send("probe\n")
         term.expect(f"PROBE={pid}@dev!")
-        sessions = self.cli("sessions").stdout.decode().splitlines()
-        self.assertEqual(len(sessions), 1)
-        sid = sessions[0].split()[0]
-        self.cli("switch", sid, "gpu")
+        self.cli("switch", "gpu", code=125)
+        term.control("switch gpu", r"\[pxsh\] gpu\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@gpu!")
-        self.cli("switch", sid, "local")
+        term.control("switch local", r"\[pxsh\] local\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@local!")
-        term.control("switch -", r"\[pxsh [^]]+\] gpu\b")
+        term.control("switch -", r"\[pxsh\] gpu\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@gpu!")
-        term.control("switch dev", r"\[pxsh [^]]+\] dev\b")
+        term.control("switch dev", r"\[pxsh\] dev\b")
         term.send("probe\n")
         term.expect(f"PROBE={pid}@dev!")
         term.finish()
-        self.cli("switch", sid, "gpu", code=125)
+        self.cli("switch", "gpu", code=125)
 
     def test_picker_and_shell_state(self):
         term = self.enter("dev")
@@ -657,9 +734,9 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.expect("<dev-ready>")
         term.control("switch", "选择目标.*> ")
         term.send("2\r")
-        term.expect(r"\[pxsh [^]]+\] gpu\b")
+        term.expect(r"\[pxsh\] gpu\b")
         term.check_shell("gpu")
-        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        term.control("switch -", r"\[pxsh\] dev\b")
         term.send("printf 'bar-%s!\\n' \"$FOO\"\r")
         term.expect("bar-pxsh_test_1!")
         term.finish()
@@ -668,11 +745,11 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term = self.enter("dev")
         term.send("export SAVED=remote\r")
         term.expect("<dev-ready>")
-        term.control("switch local", r"\[pxsh \w+\] local\b")
+        term.control("switch local", r"\[pxsh\] local\b")
         term.send("export SAVED=local; bash -c 'echo HERE=$SAVED/$TEST_HOST/$PXSH_SESSION_DIR!'\r")
         term.expect("HERE=local//!")
         for host, value in (("dev", "remote"), ("local", "local")):
-            term.control("switch -", rf"\[pxsh \w+\] {host}\b")
+            term.control("switch -", rf"\[pxsh\] {host}\b")
             term.send("printf 'KEPT=%s!\\n' \"$SAVED\"\r")
             term.expect(f"KEPT={value}!")
         term.finish()
@@ -698,21 +775,28 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
         result=self.cli("run", "gpu", "--", "wrapped-app")
         self.assertEqual(result.stdout, f"launcher={self.cwd}\nremote=gpu".encode())
 
-    def test_external_switch_with_keyboard(self):
-        term=self.enter("dev")
-        sid=self.cli("sessions").stdout.decode().split()[0]
-        self.cli("switch",sid,"gpu")
+    def local_pane(self):
+        term = Terminal(self.cwd, self.env, "enter", "local")
+        self.addCleanup(term.close)
+        term.expect(r"\[pxsh\] local\b")
+        return term
+
+    def test_current_switch_with_keyboard(self):
+        term = self.local_pane()
+        self.cli("switch", "gpu", code=125)
+        term.send("echo CONTROL=$PXSH_CONTROL_DIR!\r")
+        self.env["PXSH_CONTROL_DIR"] = term.expect(r"CONTROL=(/[^!\r\n]+)!").group(1).decode()
+        self.cli("switch", "gpu")
         term.check_shell("gpu")
-        self.cli("switch",sid,"offline",code=125)
+        self.cli("switch", "offline", code=125)
         term.check_shell("gpu")
         term.finish()
 
-    def test_external_switch_idle_and_final_output(self):
-        term = self.enter("dev")
-        sid = self.cli("sessions").stdout.decode().split()[0]
-        self.cli("switch", sid, "gpu")
+    def test_current_switch_idle_and_final_output(self):
+        term = self.local_pane()
+        term.send(f"{shlex.quote(str(BINARY))} switch gpu\r")
         # 不按键也应收到切换提示，远端退出前未换行的最后一段输出必须可见。
-        term.expect(rf"\[pxsh {sid}\] gpu\b")
+        term.expect(r"\[pxsh\] gpu\b")
         term.send("printf 'FINAL=%s!' \"$TEST_HOST\"; exit\r")
         term.expect("FINAL=gpu!")
         term.wait_exit()
@@ -721,7 +805,7 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
         term=self.enter("dev")
         term.send("(sleep .25; yes x | head -n 100000; echo DONE > marker) &\r")
         term.expect("<dev-ready>")
-        term.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        term.control("switch gpu", r"\[pxsh\] gpu\b")
         term.check_shell("gpu")
         for _ in range(160):
             if (self.root/"dev/marker").exists():
@@ -740,16 +824,16 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
             term.expect(f"PROBE={pid}@{host}!")
 
         probe("dev")
-        term.control("switch local", r"\[pxsh [^]]+\] local\b")
+        term.control("switch local", r"\[pxsh\] local\b")
         probe("local")
-        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        term.control("switch -", r"\[pxsh\] dev\b")
         probe("dev")
-        term.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        term.control("switch gpu", r"\[pxsh\] gpu\b")
         probe("gpu")
         term.control("switch offline", r"switch failed:.*offline")
-        term.control("status", r"\[pxsh [^]]+\] gpu\b")
+        term.control("status", r"\[pxsh\] gpu\b")
         probe("gpu")
-        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        term.control("switch -", r"\[pxsh\] dev\b")
         probe("dev")
         term.send("quit\n")
         term.expect("<dev-ready>")

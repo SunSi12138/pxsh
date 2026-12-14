@@ -44,34 +44,32 @@ fn launch(
     Child::spawn(tty, || platform::configure_local(runtime, path_only, local))
 }
 
+#[derive(Clone, Copy)]
 enum Target<'a> {
-    Terminal(usize),
-    External,
+    Current,
     Number(usize),
     Value(&'a str),
 }
 
 pub fn switch(args: &[String]) -> Result<String, String> {
-    let (session, target, host) = match args {
-        [sid, host] => (sid, Target::External, host),
-        [sid, id, host] if id.starts_with('@') => (sid, Target::Number(scope_id(id)?), host),
-        [sid, flag, value, host] if flag == "--id" => (sid, Target::Value(value), host),
-        _ => return Err("用法 pxsh switch SESSION [@编号 | --id 标识] HOST".into()),
+    let (target, host) = match args {
+        [host] => (Target::Current, host),
+        [id, host] if id.starts_with('@') => (Target::Number(scope_id(id)?), host),
+        [flag, value, host] if flag == "--id" => (Target::Value(value), host),
+        _ => return Err("用法 pxsh switch [@编号 | --id 标识] HOST".into()),
     };
-    let dir = state::session_dir(session)?;
-    let (id, route) = change_target(&dir, target, host, &[])?;
-    if args.len() == 2 {
-        Ok(format!("[pxsh {session}] {}", route.current))
+    let session = state::select()?;
+    let (id, route) = change_target(&session.dir, session.current, target, host, &[])?;
+    if matches!(target, Target::Current) && id == 0 {
+        Ok(route.current)
     } else {
-        Ok(format!(
-            "[pxsh {session}] @{id}  {}  {}",
-            route.value, route.current
-        ))
+        Ok(format!("@{id}  {}  {}", route.value, route.current))
     }
 }
 
 fn change_target(
     dir: &Path,
+    current: bool,
     target: Target<'_>,
     destination: &str,
     retained: &[Pane],
@@ -79,16 +77,18 @@ fn change_target(
     let _guard = state::update_lock(dir)?;
     let mut state = State::load(dir)?;
     let before = state.routes.len();
+    if !current && !state.service {
+        return Err("后台服务已结束".into());
+    }
     let id = match target {
-        Target::Terminal(id) => id,
-        Target::External if state.scope.is_empty() => 0,
-        Target::Number(id) if state.service => id,
-        Target::Value(value) if state.service => state.register(value)?,
-        _ if state.service => {
-            return Err("请用 @编号 或 --id 标识 指定服务中的会话，@0 为默认目标".into())
-        }
-        _ if state.scope.is_empty() => return Err("该会话未启用 scope".into()),
-        _ => return Err("已启用 scope，请在该终端按 Ctrl+] 切换".into()),
+        Target::Current => match state.value()? {
+            Some(value) => state.register(&value)?,
+            None if current => 0,
+            None => return Err("请用 @编号 或 --id 标识 指定对话，@0 为默认目标".into()),
+        },
+        Target::Number(id) => id,
+        Target::Value(_) if state.scope.is_empty() => return Err("当前会话未启用 scope".into()),
+        Target::Value(value) => state.register(value)?,
     };
     let route = state.routes.get_mut(id).ok_or("无效的会话编号")?;
     let next = if destination == "-" {
@@ -235,10 +235,7 @@ impl Session {
             "SSH"
         };
         let role = if self.scoped { "  · 默认 @0" } else { "" };
-        format!(
-            "[pxsh {}] {}  · {kind}{role}",
-            self.runtime.id, self.current
-        )
+        format!("[pxsh] {}  · {kind}{role}", self.current)
     }
     fn show_route(&self, id: usize, route: &Route) {
         self.say(&format!("@{id}  {}  {}", route.value, route.current));
@@ -277,7 +274,10 @@ impl Session {
             return Ok(());
         }
         let cmd = if host == LOCAL {
-            platform::native_bash(None, self.login)?
+            // The local pane can manage this session without forwarding Bash.
+            let mut shell = platform::native_bash(None, self.login)?;
+            shell.env("PXSH_CONTROL_DIR", &self.runtime.dir);
+            shell
         } else {
             ssh(&self.file, host, None)
         };
@@ -371,7 +371,8 @@ impl Session {
         } else {
             &self.panes[..]
         };
-        let (_, route) = change_target(&self.runtime.dir, Target::Terminal(id), host, retained)?;
+        let (_, route) =
+            change_target(&self.runtime.dir, true, Target::Number(id), host, retained)?;
         if id == 0 {
             self.sync(false)?;
             self.say(&self.status());

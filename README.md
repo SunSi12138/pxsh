@@ -123,7 +123,7 @@ chsh -s /usr/local/bin/pxsh
 | `switch linux-b` | 切换到指定的 SSH 主机 |
 | `switch local` | 切换到本机，与 SSH 主机分别保留终端状态 |
 | `switch -` | 返回上一个目标 |
-| `list` / `status` | 查看环境列表或当前会话编号和目标 |
+| `list` / `status` | 查看环境列表或当前目标和对话分配 |
 | `scope` / `scope NAME` / `scope off` | 查看、启用或关闭[同一终端内的对话隔离](#同一终端内的对话隔离) |
 | `local pi` | 在登录或 `enter` 会话中，从启动 pxsh 的本地目录运行 pi，使用严格 Bash 转发 |
 | `local --path pi` | 同上，仅使用 PATH 与 SHELL 转发 |
@@ -185,18 +185,23 @@ ExecStart=%h/.local/bin/pxsh --scope CODEX_THREAD_ID run --follow local -- %h/.l
 
 示例保留 `local` 作为未分配对话和无标识调用的默认目标，便于更新器在本机执行维护命令。按对话单独分配远端即可。
 
-当标准流不全是终端且启用 `--scope` 时，`pxsh sessions` 会标出 `service` 和变量名。同一用户可从其他终端操作，服务和管理命令需要使用同一个运行目录。把示例中的 `sAb1234` 换成实际编号。
+### 查看和切换对话
+
+从普通终端运行以下命令。pxsh 会自动选择当前用户运行目录中唯一启用了 `scope` 的后台服务。交互终端不参与这个选择。
 
 ```sh
-pxsh sessions
-pxsh status sAb1234
-pxsh switch sAb1234 @1 linux-a
-pxsh switch sAb1234 @2 win-b
-pxsh switch sAb1234 @1 -
-pxsh switch sAb1234 @0 local
+pxsh status
+pxsh switch @1 linux-a
+pxsh switch @2 win-b
+pxsh switch @1 -
+pxsh switch @0 local
 ```
 
-如果已知完整的对话标识，可在首次调用 Bash **之前**执行 `pxsh switch sAb1234 --id 对话标识 linux-a`。否则首次 Bash 会在当时的默认目标执行。切换失败不改动已有分配。服务重启后会话编号和分配都会重置。主机分配只用于选择执行目标，同一用户下的进程仍可访问会话记录。
+如果已知完整的对话标识，可在首次调用 Bash **之前**执行 `pxsh switch --id 对话标识 linux-a`。否则首次 Bash 会在当时的默认目标执行。切换失败不改动已有分配。pxsh 重启后对话编号和分配都会重置。
+
+在 pxsh 启动的本地程序或本地终端里，`pxsh status` 和 `pxsh switch` 优先操作所属会话。带有当前对话变量的本地进程可以直接执行 `pxsh switch linux-a`，只改变该对话的目标。没有对话变量时，在会话内使用默认目标，在外部请明确指定 `@0` 或对话。
+
+当前会话已失效，或从外部查到多个后台服务时，命令会报错，目标保持不变。每个服务可使用独立的 `XDG_RUNTIME_DIR`，管理命令使用与对应服务相同的目录。同一用户下的进程仍可访问会话记录。
 
 ## 4. 两个本地 Agent 同时工作
 
@@ -207,18 +212,12 @@ pxsh run linux-a -- pi
 pxsh run mac-c -- codex
 ```
 
-可以在各自的控制栏切换。交互终端启用 `scope` 后只能在自己的控制栏切换。未启用时，也可以从另一个终端操作。把示例编号替换为 `pxsh sessions` 列出的实际编号。
-
-```sh
-pxsh sessions
-pxsh switch sAb1234 linux-b
-pxsh switch sAb1234 -
-```
+每个交互终端独立选择目标。在对应终端按 **Ctrl+]** 输入 `switch linux-b`，输入 `switch -` 可返回上一目标。0.6 起移除了按终端编号跨终端切换的接口。
 
 - 为本地程序选择远端或切换到新主机时，通过 SSH 执行 `exit 0` 检查连接。切到本机和在控制栏直接恢复已打开的交互终端无需重连。连接失败时保留旧目标，转发失败不会自动回落本地。检查不会验证远端 Bash 是否已安装。
 - 已启动的 Bash 和正在执行的任务仍属于原主机。只有新建的 Bash 使用新目标。Agent 的对话上下文不会自动改变，切换系统或项目时请提醒它。
 - 各次转发是独立执行。交互 SSH 里的 cd、export 和本地终端的工作目录不会自动传给下一次调用。要共享上下文，请在同一条命令内完成多步操作。
-- 标准流不全是终端时，`run` 和 `use` 不启用控制栏。已启用 `scope` 的服务从外部切换时须指定 `@编号` 或 `--id 标识`。
+- 标准流不全是终端时，`run` 和 `use` 不启用控制栏。需要从外部按对话切换时，在服务启动时配置 `--scope`。
 
 ## 5. 工作边界
 
