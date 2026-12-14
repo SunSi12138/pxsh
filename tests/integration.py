@@ -60,11 +60,11 @@ else:
 
 class Terminal:
     """给 pxsh 一个有控制终端的独立会话，所有等待均有超时。"""
-    def __init__(self, cwd, env, host):
+    def __init__(self, cwd, env, *args):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
-            os.execve(BINARY, [str(BINARY), "enter"] + ([host] if host else []), env)
+            os.execve(BINARY, [str(BINARY), *args], env)
         self.data = b""
 
     def send(self, text):
@@ -113,10 +113,10 @@ class Terminal:
             if pid:
                 self.pid = None
                 if status:
-                    raise AssertionError(f"pxsh enter 退出异常，wait status={status}")
+                    raise AssertionError(f"pxsh 退出异常，wait status={status}")
                 return
             time.sleep(0.03)
-        raise AssertionError("pxsh enter 未能退出会话")
+        raise AssertionError("pxsh 未能退出会话")
 
     def close(self):
         os.close(self.fd)
@@ -153,7 +153,7 @@ class PxshTests(unittest.TestCase):
         return result
 
     def enter(self, host):
-        term = Terminal(self.cwd, self.env, host)
+        term = Terminal(self.cwd, self.env, "enter", host)
         self.addCleanup(term.close)
         term.expect(f"<{host}-ready>")
         term.check_shell(host)
@@ -162,7 +162,7 @@ class PxshTests(unittest.TestCase):
     def test_default_host_precedence(self):
         self.env["RENV_DEFAULT"] = "gpu"
         for host in ("gpu", "dev"):
-            term = Terminal(self.cwd, self.env, None)
+            term = Terminal(self.cwd, self.env, "enter")
             self.addCleanup(term.close)
             term.expect(f"<{host}-ready>")
             term.check_shell(host)
@@ -180,6 +180,29 @@ class PxshTests(unittest.TestCase):
         self.assertIn(b"diagnostic", result.stderr)
         self.cli("exec", "offline", "touch unexpected", code=255)
         self.assertFalse((self.cwd / "unexpected").exists())
+
+    def test_ssh_passthrough(self):
+        # 只记录 OpenSSH 实际收到的参数，不用本地 Bash 解释 Windows 命令。
+        ssh = self.root / "bin/ssh"
+        ssh.write_text(r"""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.argv[1:])))
+""")
+        args = ssh.with_suffix(".args")
+        script = r"""pwsh -Command "Get-Item 'D:\My Project' | Select-Object Name" """
+        self.cli("exec", "gpu", script)
+        argv = args.read_bytes().split(b"\0")
+        self.assertEqual(argv[argv.index(b"--") + 1:], [b"gpu", script.encode()])
+        self.assertIn(b"RemoteCommand=none", argv)
+
+        (self.root / "home/.ssh/config").write_text(
+            "Host dev\n    RemoteCommand zsh\n    # pxsh-shell bash\n    # pxsh-cwd /srv/app\n")
+        term = Terminal(self.cwd, self.env, "enter", "dev")
+        self.addCleanup(term.close)
+        term.wait_exit()
+        argv = args.read_bytes().split(b"\0")
+        self.assertEqual(argv, [b"--", b"dev"])
 
     def test_run_and_exec_have_distinct_entry_points(self):
         # exec 在远端启动程序，run 保留本地程序，只转发它的 Bash 调用。
@@ -208,6 +231,43 @@ class PxshTests(unittest.TestCase):
         self.cli("run", "--path", "offline", "--", "touch", "unexpected", code=125)
         self.assertFalse((self.cwd / "unexpected").exists())
         self.assertEqual(list((self.root / "rt/pxsh").glob("*")), [])
+
+    def use(self, *flags):
+        term = Terminal(self.cwd, self.env, "use", *flags, "dev")
+        self.addCleanup(term.close)
+        sid = term.expect(r"\[pxsh (\w+)\] dev\b").group(1).decode()
+        term.send("pwd\r")
+        term.expect(re.escape(str(self.cwd)))
+        return term, sid
+
+    def test_use_local_shell_and_live_agent(self):
+        term, sid = self.use("--path")
+        for shell in ("bash", '"$SHELL"'):
+            term.send(shell + " -c 'echo TARGET=\"$TEST_HOST\"!'\r")
+            term.expect("TARGET=dev!")
+        term.send("pxsh-probe; printf 'BACK=%s!\\n' \"$PWD\"\r")
+        pid = term.expect(r"READY=(\d+)!").group(1).decode()
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@dev!")
+        term.control("switch gpu", rf"\[pxsh {sid}\] gpu\b")
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@gpu!")
+        self.cli("switch", sid, "-")
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@dev!")
+        term.send("quit\n")
+        term.expect("BACK=" + re.escape(str(self.cwd)) + "!")
+        term.send("exit\r")
+        term.wait_exit()
+        self.assertFalse((self.root / "rt/pxsh" / sid).exists())
+
+    def test_use_absolute_bash(self):
+        self.strict_or_skip()
+        term, _ = self.use()
+        term.send("/bin/bash -c 'echo ABS=\"$TEST_HOST\"!'\r")
+        term.expect("ABS=dev!")
+        term.send("exit\r")
+        term.wait_exit()
 
     def test_independent_terminals(self):
         a = self.enter("dev")
@@ -279,13 +339,14 @@ class PxshTests(unittest.TestCase):
         term.expect("bar-pxsh_test_1!")
         term.finish()
 
-    def test_custom_file_and_cwd(self):
+    def test_custom_file_and_ignored_hints(self):
         config = self.root / "other config"
-        config.write_text(f"Host dev\n   # pxsh-cwd {self.root}/gpu\n")
+        config.write_text("Host dev\n   # pxsh-shell zsh\n   # pxsh-cwd /missing/path\n")
         result = self.cli("-F", str(config), "exec", "dev", "pwd")
-        self.assertEqual(result.stdout.strip(), bytes(self.root/"gpu"))
-        config.write_text("Host dev\n   # pxsh-cwd /missing/test/pxsh/xyz\n")
-        self.cli("-F", str(config), "exec", "dev", "echo 123; exit 0", code=72)
+        self.assertEqual(result.stdout.strip(), bytes(self.root / "dev"))
+        result = self.cli("-F", str(config), "run", "--path", "dev", "--", "bash", "-c", "pwd")
+        self.assertEqual(result.stdout.strip(), bytes(self.root / "dev"))
+        self.cli("exec", "dev", "", code=125)
         self.cli("exec", "-o", "test", code=125)
         self.cli("-c", "touch unexpected", code=125)
         self.assertFalse((self.cwd / "unexpected").exists())

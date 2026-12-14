@@ -1,9 +1,9 @@
 use crate::{
     hosts::Hosts,
-    platform, remote, ssh,
+    platform::{self, Local},
+    ssh,
     state::{self, Runtime, State},
     sys::{self, Child, Signals, Terminal},
-    Target,
 };
 use libc as c;
 use std::{
@@ -13,30 +13,26 @@ use std::{
     path::Path,
 };
 
-fn probe(file: &str, t: &Target) -> Result<(), String> {
-    sys::probe(ssh(file, t, &remote::probe(t)?, false, true))
+fn probe(file: &str, host: &str) -> Result<(), String> {
+    sys::probe(ssh(file, host, Some(("exit 0", false))))
 }
 
-pub fn switch(dir: &Path, destination: &str) -> Result<Target, String> {
+pub fn switch(dir: &Path, destination: &str) -> Result<String, String> {
     let _guard = state::update_lock(dir)?;
     let mut state = State::load(dir)?;
     let next = if destination == "-" {
-        if state.previous.host.is_empty() {
+        if state.previous.is_empty() {
             return Err("没有上一个目标".into());
         }
         state.previous
     } else {
-        Hosts::read(&state.file)?.get(destination)?
+        Hosts::target(destination)?
     };
-    if next.host == state.current.host {
+    if next == state.current {
         return Ok(state.current);
     }
-    probe(&state.file, &next).map_err(|e| {
-        format!(
-            "switch failed: {}，仍使用 {} ({e})",
-            next.host, state.current.host
-        )
-    })?;
+    probe(&state.file, &next)
+        .map_err(|e| format!("switch failed: {}，仍使用 {} ({e})", next, state.current))?;
     state.previous = state.current;
     state.current = next;
     state.save(dir)?;
@@ -119,7 +115,7 @@ struct Session {
     tty: Terminal,
     runtime: Runtime,
     file: String,
-    current: Target,
+    current: String,
     standalone: bool,
     editing: bool,
     picker: Option<Hosts>,
@@ -134,7 +130,7 @@ impl Session {
             .or_else(|| {
                 self.panes
                     .iter()
-                    .position(|p| p.host.as_ref() == Some(&self.current.host))
+                    .position(|p| p.host.as_ref() == Some(&self.current))
             })
     }
     fn local(&self) -> bool {
@@ -173,24 +169,24 @@ impl Session {
         p.child.signal(c::SIGWINCH);
         Ok(())
     }
-    fn ensure_shell(&mut self, t: &Target) -> Result<(), String> {
-        if self.panes.iter().any(|p| p.host.as_ref() == Some(&t.host)) {
+    fn ensure_shell(&mut self, host: &str) -> Result<(), String> {
+        if self.panes.iter().any(|p| p.host.as_deref() == Some(host)) {
             return Ok(());
         }
-        let cmd = ssh(&self.file, t, &remote::command(t, &[], true)?, true, false);
+        let cmd = ssh(&self.file, host, None);
         let child = Child::spawn(Some(&self.tty), || Ok(cmd))?;
-        self.panes.push(Pane::new(child, Some(t.host.clone())));
+        self.panes.push(Pane::new(child, Some(host.to_owned())));
         Ok(())
     }
-    fn start_local(&mut self, args: &[String], path_only: bool) -> Result<(), String> {
+    fn start_local(&mut self, local: Local<'_>, path_only: bool) -> Result<(), String> {
         if self.local() {
             return Err("当前已有本地程序，先退出该程序".into());
         }
-        if args.is_empty() {
+        if matches!(local, Local::Program([])) {
             return Err("用法 local [--path] PROGRAM [args...]".into());
         }
         probe(&self.file, &self.current)
-            .map_err(|e| format!("目标不可用 {} ({e})", self.current.host))?;
+            .map_err(|e| format!("目标不可用 {} ({e})", self.current))?;
         if path_only {
             let _ = sys::send(
                 2,
@@ -198,7 +194,7 @@ impl Session {
             );
         }
         let child = Child::spawn(Some(&self.tty), || {
-            platform::configure_agent(&self.runtime, path_only, args)
+            platform::configure_local(&self.runtime, path_only, local)
         })?;
         self.panes.push(Pane::new(child, None));
         Ok(())
@@ -297,7 +293,7 @@ impl Session {
                 if argv.first().is_some_and(|s| s == "--") {
                     argv = &argv[1..];
                 }
-                return self.start_local(argv, path);
+                return self.start_local(Local::Program(argv), path);
             }
             "send" if rest == ["ctrl-]"] => self.forward(&[29])?,
             _ => self
@@ -460,8 +456,8 @@ impl Session {
 
 pub fn run(
     file: String,
-    current: Target,
-    program: &[String],
+    current: String,
+    local: Option<Local<'_>>,
     path_only: bool,
 ) -> Result<i32, String> {
     let mut signals = Signals::new()?;
@@ -469,11 +465,11 @@ pub fn run(
     State {
         file: file.clone(),
         current: current.clone(),
-        previous: Target::default(),
+        previous: String::new(),
     }
     .save(&runtime.dir)?;
     let tty = Terminal::new()?;
-    if !tty.enabled() && program.is_empty() {
+    if !tty.enabled() && local.is_none() {
         return Err("enter 需要真实终端，非交互执行请用 pxsh exec".into());
     }
     // A non-interactive launcher has no terminal to switch. Its Bash shims
@@ -489,21 +485,18 @@ pub fn run(
         runtime,
         file,
         current: current.clone(),
-        standalone: !program.is_empty(),
+        standalone: local.is_some(),
         editing: false,
         picker: None,
         line: Vec::new(),
         exit: None,
     };
-    if program.is_empty() {
-        session.ensure_shell(&current)?;
-    } else {
-        session.start_local(program, path_only)?;
+    match local {
+        Some(local) => session.start_local(local, path_only)?,
+        None => session.ensure_shell(&current)?,
     }
     if session.tty.enabled() {
         session.say(&format!("{}  ·  Ctrl+] 打开控制栏", session.status()));
-    }
-    if session.tty.enabled() {
         session.sync(true)?;
     }
     session.events(&mut signals, changes)

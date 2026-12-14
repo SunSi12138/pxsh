@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -152,18 +153,44 @@ fn bash_launcher(program: &str, path: &OsStr) -> Option<PathBuf> {
     }
 }
 
-pub fn configure_agent(run: &Runtime, path_only: bool, args: &[String]) -> Result<Command, String> {
-    let program = args
-        .first()
-        .filter(|s| !s.is_empty())
-        .ok_or("缺少本地程序")?;
+pub enum Local<'a> {
+    Shell,
+    Program(&'a [String]),
+}
+
+pub fn configure_local(
+    run: &Runtime,
+    path_only: bool,
+    local: Local<'_>,
+) -> Result<Command, String> {
     let original_path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-    let script = bash_launcher(program, &original_path);
     let bin = run.dir.join("bin");
     let path =
         env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&original_path)))
             .map_err(|_| "会话路径包含 PATH 分隔符")?;
     let saved = run.dir.join("original-bash");
+    // use 的外层 Bash 必须从挂载前保留的入口启动，子进程才使用转发入口。
+    let local_bash = || -> Result<Command, String> {
+        let path = if path_only { system_bash()? } else { &saved };
+        let mut cmd = Command::new(path);
+        cmd.arg0("bash");
+        Ok(cmd)
+    };
+    let mut command = match local {
+        Local::Shell => local_bash()?,
+        Local::Program([]) => return Err("缺少本地程序".into()),
+        Local::Program([program, args @ ..]) => {
+            let mut cmd = if let Some(script) = bash_launcher(program, &original_path) {
+                let mut cmd = local_bash()?;
+                cmd.arg("--").arg(script);
+                cmd
+            } else {
+                Command::new(program)
+            };
+            cmd.args(args);
+            cmd
+        }
+    };
     if !path_only {
         let file = OpenOptions::new()
             .write(true)
@@ -180,16 +207,7 @@ pub fn configure_agent(run: &Runtime, path_only: bool, args: &[String]) -> Resul
             format!("{e}。已停止。显式使用 --path 只转发 PATH 与 SHELL，绝对路径仍在本机")
         })?;
     }
-    let mut command = match script {
-        Some(script) => {
-            let mut cmd = Command::new(if path_only { system_bash()? } else { &saved });
-            cmd.arg("--").arg(script);
-            cmd
-        }
-        None => Command::new(program),
-    };
     command
-        .args(&args[1..])
         .env("PXSH_SESSION", &run.id)
         .env("PXSH_SESSION_DIR", &run.dir)
         .env("SHELL", bin.join("bash"))

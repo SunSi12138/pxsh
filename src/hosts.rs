@@ -1,5 +1,4 @@
-// Only collect literal aliases and local hints. OpenSSH evaluates connection settings.
-use crate::Target;
+// Only collect literal aliases. OpenSSH evaluates connection settings.
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
@@ -7,7 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub struct Hosts(Vec<Target>);
+pub struct Hosts(Vec<String>);
 
 impl Hosts {
     pub fn read(path: &str) -> Result<Self, String> {
@@ -26,35 +25,26 @@ impl Hosts {
             parser.read(&home.join(".ssh/config"), 0)?;
         }
         // Keep declaration order and discard the index after parsing.
+        let mut names = vec![String::new(); parser.index.len()];
         for (name, i) in parser.index {
-            let t = &mut parser.targets[i];
-            t.host = name;
-            if t.shell.is_empty() {
-                t.shell.push_str("auto");
-            }
+            names[i] = name;
         }
-        Ok(Self(parser.targets))
+        Ok(Self(names))
     }
 
-    pub fn list(&self) -> &[Target] {
+    pub fn list(&self) -> &[String] {
         &self.0
     }
 
-    pub fn get(&self, name: &str) -> Result<Target, String> {
+    pub fn target(name: &str) -> Result<String, String> {
         if !valid(name) {
             return Err("无效的 SSH 目标，请使用 Host 别名或 user@host".into());
         }
-        let find = |s: &str| self.0.iter().find(|t| t.host == s);
-        let hint = find(name).or_else(|| name.split_once('@').and_then(|(_, host)| find(host)));
-        Ok(Target {
-            host: name.into(),
-            shell: hint.map_or("auto", |t| t.shell.as_str()).into(),
-            cwd: hint.map(|t| t.cwd.clone()).unwrap_or_default(),
-        })
+        Ok(name.into())
     }
 }
 
-fn valid(name: &str) -> bool {
+pub(crate) fn valid(name: &str) -> bool {
     let part = |s: &str| !s.is_empty() && !s.starts_with('-');
     name.bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"._+@:-".contains(&c))
@@ -64,7 +54,6 @@ fn valid(name: &str) -> bool {
         }
 }
 
-// Only Host and Include take a list. Leave backslashes in Windows cwd hints alone.
 fn words(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
@@ -116,7 +105,6 @@ struct Parser<'a> {
     home: Option<&'a Path>,
     seen: HashSet<(u64, u64)>,
     index: HashMap<String, usize>,
-    targets: Vec<Target>,
 }
 
 impl Parser<'_> {
@@ -152,7 +140,6 @@ impl Parser<'_> {
             return Ok(());
         };
         let mut reader = BufReader::new(file);
-        let mut active = Vec::new();
         let mut buf = String::new();
         loop {
             buf.clear();
@@ -164,8 +151,6 @@ impl Parser<'_> {
                 break;
             }
             let line = buf.trim_matches([' ', '\t', '\n', '\r']);
-            let comment = line.strip_prefix('#');
-            let line = comment.unwrap_or(line).trim_start_matches([' ', '\t']);
             let (key, tail) = line.split_at(line.find([' ', '\t', '=']).unwrap_or(line.len()));
             let tail = tail.trim_start_matches([' ', '\t']);
             let value = tail
@@ -173,63 +158,15 @@ impl Parser<'_> {
                 .unwrap_or(tail)
                 .trim_start_matches([' ', '\t']);
 
-            if comment.is_some() {
-                if !active.is_empty() {
-                    self.hint(&active, key, value)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                }
-            } else if key.eq_ignore_ascii_case("Host") {
-                active.clear();
+            if key.eq_ignore_ascii_case("Host") {
                 for name in words(value).into_iter().filter(|s| valid(s)) {
-                    let id = self.index.entry(name).or_insert_with(|| {
-                        self.targets.push(Target::default());
-                        self.targets.len() - 1
-                    });
-                    active.push(*id);
+                    let i = self.index.len();
+                    self.index.entry(name).or_insert(i);
                 }
-            } else if key.eq_ignore_ascii_case("Match") {
-                active.clear();
             } else if key.eq_ignore_ascii_case("Include") {
                 for name in words(value) {
                     self.include(&name, depth)?;
                 }
-            }
-        }
-        Ok(())
-    }
-
-    fn hint(&mut self, active: &[usize], key: &str, value: &str) -> Result<(), &'static str> {
-        let shell =
-            key.eq_ignore_ascii_case("pxsh-shell") || key.eq_ignore_ascii_case("renv-shell");
-        if !shell && !key.eq_ignore_ascii_case("pxsh-cwd") && !key.eq_ignore_ascii_case("renv-cwd")
-        {
-            return Ok(());
-        }
-        let value = value
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .unwrap_or(value);
-        if value.is_empty() || value.bytes().any(|b| b.is_ascii_control()) {
-            return Err(if shell {
-                "无效的 pxsh-shell"
-            } else {
-                "无效的 pxsh-cwd"
-            });
-        }
-        if shell
-            && !matches!(
-                value,
-                "auto" | "bash" | "zsh" | "powershell" | "pwsh" | "git-bash" | "wsl"
-            )
-        {
-            return Err("不支持的 pxsh-shell");
-        }
-        for &i in active {
-            let t = &mut self.targets[i];
-            let dest = if shell { &mut t.shell } else { &mut t.cwd };
-            if dest.is_empty() {
-                dest.push_str(value);
             }
         }
         Ok(())
@@ -243,22 +180,19 @@ mod tests {
 
     #[test]
     fn explicit_targets() {
-        let hosts = Hosts(Vec::new());
         for name in ["dev", "user@mail.example.org", "::1", "user@2001:db8::1"] {
-            let t = hosts.get(name).unwrap();
-            assert_eq!(t.host, name);
-            assert_eq!(t.shell, "auto");
+            assert_eq!(Hosts::target(name).unwrap(), name);
         }
         for name in [
             "", "-o", "a@-host", "hi@", "@a", "a@b@c", "a\nb", "name;bad", "a b", "a*bc",
             "x$(cmd)", "/path", "a'b",
         ] {
-            assert!(hosts.get(name).is_err(), "{name:?}");
+            assert!(Hosts::target(name).is_err(), "{name:?}");
         }
     }
 
     #[test]
-    fn discovery_and_hints() {
+    fn discovery() {
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -278,18 +212,15 @@ mod tests {
         fs::write(
             &config,
             r#"
-            # pxsh-shell zsh
+            # Host commented-out
             Include "project hosts/*.conf" ~/.ssh/*.extra
             Host "alpha" alias !private *.org test? [a-z] # comment
-                # pxsh-shell bash
-                # pxsh-cwd /srv/项目 A
+                # pxsh-cwd ''
+                # pxsh-shell unknown
             Host *
-                # pxsh-shell pwsh
             Host beta
             Match all
-                # pxsh-cwd /not-a-default
             Host=alias
-                # pxsh-shell pwsh
         "#,
         )
         .unwrap();
@@ -297,45 +228,15 @@ mod tests {
             inc.join("a.conf"),
             r#"
             hOsT = windows
-                # pxsh-shell git-bash
-                # pxsh-cwd "D:\My Project"
             Include "${HOME}/.ssh/config"
         "#,
         )
         .unwrap();
-        fs::write(inc.join("b.conf"), "Host mac\r\n  # pxsh-shell zsh\r\n").unwrap();
-        fs::write(ssh.join("site.extra"), "Host alpha\n  # renv-shell wsl\n").unwrap();
-        let hosts = read().unwrap();
-        let all = hosts.list();
+        fs::write(inc.join("b.conf"), "Host mac\r\n").unwrap();
+        fs::write(ssh.join("site.extra"), "Host alpha\n").unwrap();
         assert_eq!(
-            all.iter().map(|t| t.host.as_str()).collect::<Vec<_>>(),
+            read().unwrap().list(),
             ["windows", "mac", "alpha", "alias", "beta"]
         );
-        let windows = hosts.get("alice@windows").unwrap();
-        assert_eq!(windows.host, "alice@windows");
-        assert_eq!(windows.shell, "git-bash");
-        assert_eq!(windows.cwd, r"D:\My Project");
-        assert_eq!(all[1].shell, "zsh");
-        assert_eq!(all[2].shell, "wsl");
-        assert_eq!(all[3].shell, "bash");
-        assert_eq!(all[3].cwd, "/srv/项目 A");
-        assert_eq!(all[4].shell, "auto");
-        assert!(all[4].cwd.is_empty());
-
-        for hint in ["pxsh-shell bad", "pxsh-cwd /home/a\x07", "renv-shell ''"] {
-            fs::write(&config, format!("Host server\n  # {hint}\n")).unwrap();
-            assert!(read().is_err());
-        }
-        fs::write(
-            &config,
-            "Host server\n# renv-shell=wsl\n# renv-cwd /mnt/d/test\n",
-        )
-        .unwrap();
-        let legacy = Hosts::read(config.to_str().unwrap())
-            .unwrap()
-            .get("server")
-            .unwrap();
-        assert_eq!(legacy.shell, "wsl");
-        assert_eq!(legacy.cwd, "/mnt/d/test");
     }
 }

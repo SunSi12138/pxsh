@@ -1,4 +1,4 @@
-use crate::Target;
+use crate::hosts;
 use std::{
     env,
     ffi::{CString, OsString},
@@ -134,14 +134,18 @@ impl Drop for Runtime {
 
 pub struct State {
     pub file: String,
-    pub current: Target,
-    pub previous: Target,
+    pub current: String,
+    pub previous: String,
 }
 
-// 与旧版共享七行格式。只记录配置路径和前后两个目标，不写入命令或环境变量。
+// 只记录配置路径和前后两个目标，不写入命令或环境变量。
 const MAX_STATE: usize = 1024 * 1024;
 
 impl State {
+    fn valid_targets(&self) -> bool {
+        hosts::valid(&self.current) && (self.previous.is_empty() || hosts::valid(&self.previous))
+    }
+
     pub fn load(dir: &Path) -> Result<Self, String> {
         if !private_dir(dir) {
             return Err("会话不存在或目录权限不正确".into());
@@ -164,40 +168,28 @@ impl State {
         }
         let mut fields = data.split_terminator('\n');
         let mut next = || fields.next().map(str::to_owned).ok_or("会话记录不完整");
-        let file = next()?;
-        let mut target = || -> Result<Target, String> {
-            Ok(Target {
-                host: next()?,
-                shell: next()?,
-                cwd: next()?,
-            })
+        let state = Self {
+            file: next()?,
+            current: next()?,
+            previous: next()?,
         };
-        let current = target()?;
-        let previous = target()?;
-        if current.host.is_empty() || fields.next().is_some() {
+        if !state.valid_targets() || fields.next().is_some() {
             return Err("会话记录无效".into());
         }
-        Ok(Self {
-            file,
-            current,
-            previous,
-        })
+        Ok(state)
     }
 
     // 仅在新会话初始化或持有 update_lock 时调用。读者只会看到完整的快照。
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let mut data = String::with_capacity(256);
-        let (a, b) = (&self.current, &self.previous);
-        for field in [
-            &self.file, &a.host, &a.shell, &a.cwd, &b.host, &b.shell, &b.cwd,
-        ] {
+        for field in [&self.file, &self.current, &self.previous] {
             if field.contains(['\0', '\r', '\n']) {
                 return Err("会话配置含无效字符".into());
             }
             data.push_str(field);
             data.push('\n');
         }
-        if a.host.is_empty() || data.len() > MAX_STATE {
+        if !self.valid_targets() || data.len() > MAX_STATE {
             return Err("会话记录无效".into());
         }
         let tmp = dir.join("state.new");
@@ -227,25 +219,31 @@ mod tests {
         assert!(!valid_id("s123/45"));
         let mut state = State {
             file: "/配置/ssh config".into(),
-            current: Target {
-                host: "dev".into(),
-                shell: "bash".into(),
-                cwd: "/a b".into(),
-            },
-            previous: Target::default(),
+            current: "dev".into(),
+            previous: String::new(),
         };
         state.save(&dir).unwrap();
         let path = dir.join("state");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "/配置/ssh config\ndev\nbash\n/a b\n\n\n\n"
+            "/配置/ssh config\ndev\n\n"
         );
         assert_eq!(State::load(&dir).unwrap().current, state.current);
-        state.current.host.push('\n');
+        state.previous = "test".into();
+        state.save(&dir).unwrap();
+        assert_eq!(State::load(&dir).unwrap().previous, state.previous);
+        state.current.push('\n');
         assert!(state.save(&dir).is_err());
-        assert_eq!(State::load(&dir).unwrap().current.host, "dev");
-        fs::write(path, "foo\nbar\n").unwrap();
-        assert!(State::load(&dir).is_err());
+        assert_eq!(State::load(&dir).unwrap().current, "dev");
+        for invalid in [
+            "foo\nbar\n",
+            "/config\ndev\nbash\n/a b\n\n\n\n",
+            "\ndev\n-o\n",
+            "\ninvalid host\n\n",
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(State::load(&dir).is_err());
+        }
         drop(run);
         assert!(!dir.exists());
     }
