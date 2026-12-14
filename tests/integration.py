@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""离线黑盒测试。运行 python3 tests/integration.py [二进制路径]。"""
+import errno
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
+              else Path(__file__).resolve().parents[1] / "pxsh").resolve()
+
+# 只模拟 SSH 进程边界。远端使用独立环境、目录和系统 PATH，避免再次进入本机 shim。
+SSH = r'''#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+host, *cmd = sys.argv[sys.argv.index("--") + 1:]
+if host == "offline":
+    print("offline: connection failed", file=sys.stderr)
+    sys.exit(255)
+if host not in ("dev", "gpu") or len(cmd) > 1:
+    sys.exit(64)
+home = Path(__file__).resolve().parents[1] / host
+os.chdir(home)
+env = dict(PATH=str(home.parent / "server") + ":/usr/bin:/bin", HOME=str(home), SHELL="/bin/bash", TEST_HOST=host,
+           TERM="dumb", PS1=f"<{host}-ready> ", HISTFILE="/dev/null")
+if cmd:
+    os.execve(home.parent/"server/bash", ["bash", "-c", cmd[0]], env)
+os.execve(home.parent/"server/bash", ["bash", "--noprofile", "--norc", "-i"], env)
+'''
+
+# 模拟一个常驻本地的 Agent。每轮都通过 PATH 新建 bash，输出自己的 PID 和实际执行环境。
+AGENT = r'''#!/usr/bin/python3
+import os, subprocess, sys
+if "TEST_HOST" in os.environ:
+    sys.exit("agent ran on the remote host")
+pid = os.getpid()
+def probe():
+    output = subprocess.check_output(["bash", "-c", 'printf "%s" "$TEST_HOST"'],
+                                     stdin=subprocess.DEVNULL, text=True)
+    print(f"PROBE={pid}@{output}!", flush=True)
+if len(sys.argv) > 1:
+    print("ARG=" + sys.argv[1], flush=True)
+    probe()
+else:
+    print(f"READY={pid}!", flush=True)
+    for line in sys.stdin:
+        if line.strip() == "quit":
+            break
+        probe()
+'''
+
+
+class Terminal:
+    """给 pxsh 一个有控制终端的独立会话，所有等待均有超时。"""
+    def __init__(self, cwd, env, host):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(cwd)
+            os.execve(BINARY, [str(BINARY), "enter"] + ([host] if host else []), env)
+        self.data = b""
+
+    def send(self, text):
+        os.write(self.fd, text.encode())
+
+    def expect(self, pattern):
+        deadline = time.monotonic() + 6
+        while True:
+            match = re.search(pattern.encode(), self.data)
+            if match:
+                self.data = self.data[match.end():]
+                return match
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                break
+            try:
+                block = os.read(self.fd, 8192)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not block:
+                break
+            self.data += block
+        raise AssertionError(f"未匹配 {pattern!r}，收到 {self.data[-1200:]!r}")
+
+    def control(self, cmd, result=None):
+        self.send("\x1d")
+        self.expect("pxsh> ")
+        self.send(cmd + "\r")
+        if result:
+            self.expect(result)
+
+    def check_shell(self, host):
+        # 回显包含 %s 和变量名，只有真正执行结果才能满足正则。
+        self.send("printf 'SHELL=%s!\\n' \"$TEST_HOST\"\r")
+        self.expect(f"SHELL={host}!")
+
+    def finish(self):
+        self.control("exit")
+        for _ in range(100):
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.pid = None
+                if status:
+                    raise AssertionError(f"pxsh enter 退出异常，wait status={status}")
+                return
+            time.sleep(0.03)
+        raise AssertionError("Ctrl+] exit 未能退出会话")
+
+    def close(self):
+        os.close(self.fd)
+        if self.pid and not os.waitpid(self.pid, os.WNOHANG)[0]:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+
+
+class PxshTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pxsh-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        for sub in ("bin", "home/.ssh", "rt", "dev", "gpu", "local"):
+            (root / sub).mkdir(mode=0o700, parents=True)
+        # 本地模拟的远端使用单独的 Bash 路径，与客户端私有挂载隔离。
+        (root / "server").mkdir()
+        shutil.copyfile("/bin/bash", root / "server/bash")
+        (root / "server/bash").chmod(0o700)
+        self.root = root
+        for name, body in (("ssh", SSH), ("pxsh-probe", AGENT)):
+            prog = root / "bin" / name
+            prog.write_text(body, encoding="utf-8")
+            prog.chmod(0o700)
+        (root / "home/.ssh/config").write_text("Host dev\nHost gpu\nHost offline\n")
+        self.cwd = root / "local"
+        self.env = dict(PATH=f"{root}/bin:/usr/bin:/bin", HOME=str(root / "home"),
+                        XDG_RUNTIME_DIR=str(root / "rt"), SHELL="/bin/bash", TERM="dumb")
+
+    def cli(self, *args, stdin=b"", code=0):
+        result = subprocess.run([BINARY, *args], cwd=self.cwd, env=self.env,
+                                input=stdin, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, code, result)
+        return result
+
+    def enter(self, host):
+        term = Terminal(self.cwd, self.env, host)
+        self.addCleanup(term.close)
+        term.expect(f"<{host}-ready>")
+        term.check_shell(host)
+        return term
+
+    def test_default_host_precedence(self):
+        self.env["RENV_DEFAULT"] = "gpu"
+        for host in ("gpu", "dev"):
+            term = Terminal(self.cwd, self.env, None)
+            self.addCleanup(term.close)
+            term.expect(f"<{host}-ready>")
+            term.check_shell(host)
+            term.finish()
+            self.env["PXSH_DEFAULT"] = "dev"
+
+    def test_list_and_exec(self):
+        hosts = self.cli("list").stdout.decode()
+        for host in ("dev", "gpu", "offline"):
+            self.assertRegex(hosts, rf"\b{host}\b")
+        payload = b"input\x00$HOME\n"
+        script = '''printf '%s:' "$TEST_HOST"; cat; echo diagnostic >&2; exit 37'''
+        result = self.cli("exec", "dev", script, stdin=payload, code=37)
+        self.assertEqual(result.stdout, b"dev:" + payload)
+        self.assertIn(b"diagnostic", result.stderr)
+        self.cli("exec", "offline", "touch unexpected", code=255)
+        self.assertFalse((self.cwd / "unexpected").exists())
+
+    def test_run_path(self):
+        arg = """a b'"; $(echo wrong) $HOME"""
+        result = self.cli("run", "--path", "dev", "--", "pxsh-probe", arg)
+        self.assertIn(b"ARG=" + arg.encode(), result.stdout)
+        self.assertRegex(result.stdout, rb"PROBE=\d+@dev!")
+
+    def test_independent_terminals(self):
+        a = self.enter("dev")
+        b = self.enter("gpu")
+        # 未按热键时，控制命令示例必须原样交给远端。
+        a.send("printf 'LITERAL=%s!\\n' 'switch gpu'\r")
+        a.expect("LITERAL=switch gpu!")
+        a.check_shell("dev")
+        a.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        a.check_shell("gpu")
+        a.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        a.check_shell("dev")
+        b.check_shell("gpu")
+        a.finish()
+        b.check_shell("gpu")
+        b.finish()
+
+    def strict_or_skip(self):
+        check = subprocess.run([BINARY, "doctor"], cwd=self.cwd, env=self.env,
+                               capture_output=True, timeout=5)
+        if check.returncode:
+            self.skipTest("系统不支持当前用户建立命名空间 " + check.stderr.decode())
+    
+    def test_absolute_path(self):
+        self.strict_or_skip()
+        original = os.stat("/bin/bash")
+        for bash in ("/bin/bash", "/usr/bin/bash", "bash"):
+            if bash.startswith("/") and not Path(bash).exists():
+                continue
+            r = self.cli("run", "dev", "--", bash, "-c",
+                         'echo "$TEST_HOST|$1"; cat; exit 39', "a", "O'Neil $HOME",
+                         stdin=b"stream", code=39)
+            self.assertEqual(r.stdout, b"dev|O'Neil $HOME\nstream")
+        self.assertEqual(os.stat("/bin/bash").st_ino, original.st_ino)
+        self.assertFalse((self.root/"rt/pxsh").stat().st_mode & 0o077)
+        self.assertEqual(list((self.root/"rt/pxsh").iterdir()), [])
+
+    def test_strict_live_agent_and_external_switch(self):
+        self.strict_or_skip()
+        agent = self.root / "bin/pxsh-probe"
+        agent.write_text(AGENT.replace('["bash",', '["/bin/bash",'))
+        term = self.enter("dev")
+        term.control("local pxsh-probe")
+        pid = term.expect(r"READY=(\d+)!").group(1).decode()
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@dev!")
+        sessions = self.cli("sessions").stdout.decode().splitlines()
+        self.assertEqual(len(sessions), 1)
+        sid = sessions[0].split()[0]
+        self.cli("switch", sid, "gpu")
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@gpu!")
+        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        term.send("probe\n")
+        term.expect(f"PROBE={pid}@dev!")
+        term.finish()
+        self.cli("switch", sid, "gpu", code=125)
+
+    def test_picker_and_shell_state(self):
+        term = self.enter("dev")
+        term.send("export FOO=pxsh_test_1\r")
+        term.expect("<dev-ready>")
+        term.control("switch", "选择目标.*> ")
+        term.send("2\r")
+        term.expect(r"\[pxsh [^]]+\] gpu\b")
+        term.check_shell("gpu")
+        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        term.send("printf 'bar-%s!\\n' \"$FOO\"\r")
+        term.expect("bar-pxsh_test_1!")
+        term.finish()
+
+    def test_custom_file_and_cwd(self):
+        config = self.root / "other config"
+        config.write_text(f"Host dev\n   # pxsh-cwd {self.root}/gpu\n")
+        result = self.cli("-F", str(config), "exec", "dev", "pwd")
+        self.assertEqual(result.stdout.strip(), bytes(self.root/"gpu"))
+        config.write_text("Host dev\n   # pxsh-cwd /missing/test/pxsh/xyz\n")
+        self.cli("-F", str(config), "exec", "dev", "echo 123; exit 0", code=72)
+        self.cli("exec", "-o", "test", code=125)
+        self.cli("-c", "touch unexpected", code=125)
+        self.assertFalse((self.cwd / "unexpected").exists())
+
+    def test_local_bash_launcher(self):
+        self.strict_or_skip()
+        app = self.root / "bin/wrapped-app"
+        app.write_text("""#!/usr/bin/env bash
+printf 'launcher=%s\\n' "$PWD"
+exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
+""")
+        app.chmod(0o700)
+        result=self.cli("run", "gpu", "--", "wrapped-app")
+        self.assertEqual(result.stdout, f"launcher={self.cwd}\nremote=gpu".encode())
+
+    def test_external_switch_with_keyboard(self):
+        term=self.enter("dev")
+        sid=self.cli("sessions").stdout.decode().split()[0]
+        self.cli("switch",sid,"gpu")
+        term.check_shell("gpu")
+        self.cli("switch",sid,"offline",code=125)
+        term.check_shell("gpu")
+        term.finish()
+
+    def test_background_output(self):
+        term=self.enter("dev")
+        term.send("(sleep .25; yes x | head -n 100000; echo DONE > marker) &\r")
+        term.expect("<dev-ready>")
+        term.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        term.check_shell("gpu")
+        for _ in range(160):
+            if (self.root/"dev/marker").exists():
+                break
+            time.sleep(.025)
+        self.assertTrue((self.root/"dev/marker").exists())
+        term.finish()
+
+    def test_live_agent_switch(self):
+        term = self.enter("dev")
+        term.control("local --path pxsh-probe")
+        pid = term.expect(r"READY=(\d+)!").group(1).decode()
+
+        def probe(host):
+            term.send("probe\n")
+            term.expect(f"PROBE={pid}@{host}!")
+
+        probe("dev")
+        term.control("switch gpu", r"\[pxsh [^]]+\] gpu\b")
+        probe("gpu")
+        term.control("switch offline", r"switch failed:.*offline")
+        term.control("status", r"\[pxsh [^]]+\] gpu\b")
+        probe("gpu")
+        term.control("switch -", r"\[pxsh [^]]+\] dev\b")
+        probe("dev")
+        term.send("quit\n")
+        term.expect("<dev-ready>")
+        term.check_shell("dev")
+        term.finish()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
