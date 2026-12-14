@@ -105,6 +105,9 @@ class Terminal:
 
     def finish(self):
         self.control("exit")
+        self.wait_exit()
+
+    def wait_exit(self):
         for _ in range(100):
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
@@ -113,7 +116,7 @@ class Terminal:
                     raise AssertionError(f"pxsh enter 退出异常，wait status={status}")
                 return
             time.sleep(0.03)
-        raise AssertionError("Ctrl+] exit 未能退出会话")
+        raise AssertionError("pxsh enter 未能退出会话")
 
     def close(self):
         os.close(self.fd)
@@ -178,11 +181,33 @@ class PxshTests(unittest.TestCase):
         self.cli("exec", "offline", "touch unexpected", code=255)
         self.assertFalse((self.cwd / "unexpected").exists())
 
+    def test_run_and_exec_have_distinct_entry_points(self):
+        # exec 在远端启动程序，run 保留本地程序，只转发它的 Bash 调用。
+        remote = self.cli("exec", "dev", "pwd")
+        local = self.cli("run", "--path", "dev", "--", "/bin/pwd")
+        self.assertEqual(remote.stdout.strip(), bytes(self.root / "dev"))
+        self.assertEqual(local.stdout.strip(), bytes(self.cwd))
+        self.cli("run", "dev", "--", code=125)
+        self.cli("exec", "local", "--", "true", code=125)
+
     def test_run_path(self):
         arg = """a b'"; $(echo wrong) $HOME"""
         result = self.cli("run", "--path", "dev", "--", "pxsh-probe", arg)
         self.assertIn(b"ARG=" + arg.encode(), result.stdout)
         self.assertRegex(result.stdout, rb"PROBE=\d+@dev!")
+
+    def test_run_pipes(self):
+        payload = b"stdin\x00$HOME"
+        script = '''printf '%s:' "$TEST_HOST"; cat; printf 'diagnostic' >&2; exit 41'''
+        result = self.cli("run", "--path", "gpu", "--", "bash", "-c", script,
+                          stdin=payload, code=41)
+        self.assertEqual(result.stdout, b"gpu:" + payload)
+        self.assertIn(b"diagnostic", result.stderr)
+
+    def test_run_failed_probe(self):
+        self.cli("run", "--path", "offline", "--", "touch", "unexpected", code=125)
+        self.assertFalse((self.cwd / "unexpected").exists())
+        self.assertEqual(list((self.root / "rt/pxsh").glob("*")), [])
 
     def test_independent_terminals(self):
         a = self.enter("dev")
@@ -284,6 +309,16 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
         self.cli("switch",sid,"offline",code=125)
         term.check_shell("gpu")
         term.finish()
+
+    def test_external_switch_idle_and_final_output(self):
+        term = self.enter("dev")
+        sid = self.cli("sessions").stdout.decode().split()[0]
+        self.cli("switch", sid, "gpu")
+        # 不按键也应收到切换提示，远端退出前未换行的最后一段输出必须可见。
+        term.expect(rf"\[pxsh {sid}\] gpu\b")
+        term.send("printf 'FINAL=%s!' \"$TEST_HOST\"; exit\r")
+        term.expect("FINAL=gpu!")
+        term.wait_exit()
 
     def test_background_output(self):
         term=self.enter("dev")

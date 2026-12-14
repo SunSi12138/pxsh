@@ -1,7 +1,6 @@
-# Local builds and release packaging
+/target/
 /pxsh
-/SHA256SUMS
-/pxsh-*.tar.gz
-/tests/*.test
+/dist/
+/stage/
 __pycache__/
 *.py[cod]

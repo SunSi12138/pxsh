@@ -1,0 +1,3 @@
+[target.'cfg(all(target_os = "linux", target_env = "musl"))']
+linker = "rust-lld"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=--icf=safe"]

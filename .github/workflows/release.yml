@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TARGET_DIR: target
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check tag and install cross-build tools
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+
+      - name: Test and package both Linux architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist stage/pxsh
+          for arch in x86_64 aarch64; do
+            target="$arch-unknown-linux-musl"
+            cargo test --locked --target "$target"
+            cargo build --release --locked --target "$target"
+            bin="target/$target/release/pxsh"
+            headers=$(readelf -lWd "$bin")
+            if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
+              echo "Expected a static executable for $arch" >&2
+              exit 1
+            fi
+            if [[ "$arch" == x86_64 ]]; then
+              python3 tests/integration.py "$bin"
+              actual=$("$bin" --version)
+            else
+              actual=$(qemu-aarch64 "$bin" --version)
+            fi
+            test "$actual" = "pxsh ${GITHUB_REF_NAME#v}"
+            install -m755 "$bin" stage/pxsh/pxsh
+            (cd stage/pxsh && sha256sum pxsh > SHA256SUMS)
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+              -C stage -czf "dist/pxsh-${GITHUB_REF_NAME#v}-linux-$arch.tar.gz" pxsh
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
+            --verify-tag --title "pxsh $GITHUB_REF_NAME" \
+            --notes 'Static Linux binaries for x86-64 and ARM64. Verify with SHA256SUMS, extract the archive and run ./pxsh/pxsh doctor. The client uses system OpenSSH.'

@@ -1,0 +1,18 @@
+[package]
+name = "pxsh"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Per-terminal SSH sessions and remote Bash forwarding for Linux"
+repository = "https://github.com/SunSi12138/pxsh"
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
