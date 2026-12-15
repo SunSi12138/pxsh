@@ -40,7 +40,7 @@ pxsh list
 
 静态二进制使用本机的 OpenSSH 客户端和 Bash。`doctor` 只检查本机条件，不连接远端。终端里的 Tab 补全由当前 Shell 及其配置提供。pxsh 不依赖补全包，也不附带专用补全脚本。
 
-**从 0.7.0 升级**后，在 pxsh 0.7.1 下重新启动正在运行的 Agent 和相关服务。原有 systemd 配置无需修改。
+**从 0.7.x 升级**到 0.8.0 后，请重启由 pxsh 启动的 Agent 和服务。重启会清空 Scope 的目标分配。转发的命令现在由远端账户的默认 Shell 解释。需要 Bash 时，请在发给 SSH 的命令中显式调用，例如 `bash -lc 'hostname'`。
 
 **从更早版本升级**时，先退出旧会话，更新脚本和服务配置。直接进入终端统一用 `pxsh [HOST]`，两种本地启动方式统一用 `pxsh run HOST [PROGRAM [ARGS...]]`。旧的 `enter`、`use` 命令和 `--` 分隔符已移除。`run` 必须指定目标。`-F FILE`、`--scope NAME`、`--adapter FILE`、`--path` 和 `--follow` 可以放在 `run` 之前或 `run` 与 `HOST` 之间。程序名之后的参数全部交给该程序。
 

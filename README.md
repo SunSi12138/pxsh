@@ -40,7 +40,7 @@ pxsh list
 
 The static binary uses the system OpenSSH client and Bash. `doctor` checks local requirements without connecting. Tab completion at a shell prompt comes from that shell and its configuration. pxsh requires no completion package and ships no custom completion scripts.
 
-**Upgrading from 0.7.0** — Restart running agents and their services under pxsh 0.7.1. Existing systemd units need no changes.
+**Upgrading from 0.7.x** — Restart agents and services that run under pxsh after installing 0.8.0. Restarting clears Scope assignments. Forwarded commands now run in the remote account's default shell. If a command needs Bash, include it explicitly in the command sent to SSH, for example `bash -lc 'hostname'`.
 
 **Upgrading from earlier versions** — Close old sessions and update scripts and service units. Direct terminals now use `pxsh [HOST]` and both local launch modes use `pxsh run HOST [PROGRAM [ARGS...]]`. The old `enter` and `use` commands and the `--` separator are gone. Specify a target for every `run`. Put `-F FILE`, `--scope NAME`, `--adapter FILE`, `--path` or `--follow` before `run` or between `run` and `HOST`. Arguments after the program belong to that program.
 
