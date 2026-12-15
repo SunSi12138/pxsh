@@ -62,6 +62,19 @@ Verify the host and account with `ssh linux-a` first. Direct SSH terminals honor
 - **Strict mode.** By default, `run` covers `/bin/bash` and `/usr/bin/bash` in a private mount namespace, plus `PATH` and `SHELL`. It requires Linux user and mount namespaces, access to `/proc` and a writable runtime directory. Test with `pxsh run linux-a /bin/bash -c hostname`.
 - **Limited mode.** If namespaces are unavailable, strict mode stops. Opt into `pxsh run --path linux-a codex` to cover only Bash calls through `PATH` or `SHELL`. **Absolute paths stay local.** Direct SSH terminals and `exec` need no private mounts.
 
+### SSH configuration permissions in strict mode
+
+If only strict mode reports `Bad owner or permissions on /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`, a root-owned file may appear to belong to `nobody` in the private user namespace. `pxsh doctor` checks configuration with `ssh -G`. A system ownership error confined to strict mode produces a `[WARN]` and returns 0 if other checks pass. If ordinary SSH also fails, check the file’s ownership and permissions first.
+
+If you have a trusted `~/.ssh/config` and the target does not need system settings, keep strict mode and select the user configuration explicitly.
+
+```sh
+pxsh -F ~/.ssh/config doctor
+pxsh -F ~/.ssh/config run linux-a codex
+```
+
+`-F` skips the default system configuration only for SSH clients started by pxsh. For direct calls from a local program, use `ssh -F ~/.ssh/config linux-a` separately.
+
 ## Switch in a terminal
 
 In an interactive pxsh terminal, **type a full command at the start of a fresh line and press Enter**. The Linux client recognizes the following lines locally, even while connected over SSH or running a CLI. No remote installation is needed.

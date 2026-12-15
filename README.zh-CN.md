@@ -62,6 +62,19 @@ Host linux-a
 - **严格模式**是 `run` 的默认行为。除设置 `PATH` 和 `SHELL` 外，还在私有挂载命名空间内覆盖 `/bin/bash` 和 `/usr/bin/bash`。需要可用的 Linux 用户和挂载命名空间、可访问的 `/proc` 和可写的运行目录。可用 `pxsh run linux-a /bin/bash -c hostname` 验证。
 - **仅靠路径转发**适用于无法创建命名空间的系统。严格模式此时会停止。显式选择 `pxsh run --path linux-a codex` 只转发通过 `PATH` 或 `SHELL` 调用的 Bash，**绝对路径仍在本机执行**。直接进入 SSH 终端和 `exec` 都不需要私有挂载。
 
+### 严格模式下的 SSH 配置权限报错
+
+如果只有严格模式报 `Bad owner or permissions on /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`，可能是 root 拥有的文件在私有用户命名空间中显示为 `nobody`。`pxsh doctor` 会用 `ssh -G` 检查配置。仅严格模式出现这类系统配置错误时显示 `[WARN]`，其他检查通过时返回 0。若普通终端也报错，请先检查文件属主和权限。
+
+如果已有可信的 `~/.ssh/config`，且目标不依赖系统配置，可保留严格模式并显式指定用户配置。
+
+```sh
+pxsh -F ~/.ssh/config doctor
+pxsh -F ~/.ssh/config run linux-a codex
+```
+
+`-F` 会跳过默认系统配置，只影响 pxsh 启动的 SSH。在本地程序中直接调用 `ssh` 时，需单独使用 `ssh -F ~/.ssh/config linux-a`。
+
 ## 终端内切换
 
 在 pxsh 交互终端里，**从新行开头直接输入完整命令并回车**。无论当前是本地 Shell、SSH 终端还是 CLI，下面这些输入都由 Linux 客户端处理，远端无需安装 pxsh。

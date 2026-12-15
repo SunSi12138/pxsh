@@ -29,7 +29,11 @@ pxsh \- switch SSH terminals and forward Bash calls from local programs
 [\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR] \fIHOST\fR
 .br
 .B pxsh
-\fBstatus\fR | \fBdoctor\fR | \fB\-\-login\fR | \fB\-\-help\fR | \fB\-\-version\fR
+[\fB\-F\fR \fIFILE\fR]
+.B doctor
+.br
+.B pxsh
+\fBstatus\fR | \fB\-\-login\fR | \fB\-\-help\fR | \fB\-\-version\fR
 .SH DESCRIPTION
 With a host argument,
 .B pxsh
@@ -79,6 +83,12 @@ to the previous target.
 .TP
 .B doctor
 Check local SSH, pseudo-terminal and private mount support offline.
+Run \fBssh \-G\fR for 127.0.0.1 in strict mode with hostname canonicalization
+disabled and \fBSHELL\fR set to \fI/bin/false\fR.
+This does not test other hosts or rules that depend on \fBMatch exec\fR.
+If only strict mode rejects a system configuration file's ownership,
+warn without changing the exit status.
+A root-owned file may appear to belong to nobody in the private user namespace.
 .SH REMOTE TERMINALS
 Direct SSH terminals honor the OpenSSH \fBRequestTTY\fR setting.
 For \fBexec\fR and forwarded Bash, pxsh requests a remote pseudo-terminal
@@ -94,6 +104,9 @@ After \fBexec\fR, force or disable a remote pseudo-terminal, respectively.
 .TP
 .BI "\-F " FILE
 Read SSH aliases from \fIFILE\fR and pass it to OpenSSH.
+This skips the default system configuration for SSH clients started by
+pxsh, including the \fBdoctor\fR check.
+Independent SSH commands need their own \fB\-F\fR option.
 .TP
 .BI "\-\-scope " NAME
 Group Bash calls by the value of environment variable \fINAME\fR.

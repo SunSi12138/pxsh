@@ -26,6 +26,8 @@ SSH = r'''#!/usr/bin/python3
 import os, sys
 from pathlib import Path
 sep = sys.argv.index("--")
+if "-G" in sys.argv[1:sep]:
+    sys.exit(0)
 if "TEST_SSH_FLAGS" in os.environ:
     with open(os.environ["TEST_SSH_FLAGS"], "a") as log:
         print(*(a for a in sys.argv[1:sep] if a in ("-tt", "-t", "-T")), file=log)
@@ -975,8 +977,77 @@ if host == "gpu" and cmd == ["exit 0"]:
     def strict_or_skip(self):
         check = subprocess.run([BINARY, "doctor"], cwd=self.cwd, env=self.env,
                                capture_output=True, timeout=5)
-        if check.returncode:
+        if check.returncode == 1 and b"strict mode unavailable:" in check.stderr:
             self.skipTest("Namespaces unavailable for the current user: " + check.stderr.decode())
+        self.assertEqual(check.returncode, 0, check)
+        self.assertIn(b"[OK] OpenSSH configuration (strict mode)", check.stdout)
+
+    def test_doctor_strict_config(self):
+        self.strict_or_skip()
+        # Fail only when the actual Bash bind mount is visible to ssh.
+        self.env["PXSH_BINARY"] = str(BINARY)
+        (self.root / "bin/ssh").write_text(r'''#!/usr/bin/python3
+import os, sys
+assert sys.argv[1:] == ["-G", "-T", "-o", "CanonicalizeHostname=no", "--", "127.0.0.1"]
+assert os.environ["SHELL"] == "/bin/false"
+print("private config dump")
+if os.path.samefile("/bin/bash", os.environ["PXSH_BINARY"]):
+    print("Bad owner or permissions on /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf", file=sys.stderr)
+    sys.exit(255)
+''')
+        result = self.cli("doctor")
+        self.assertIn(b"[OK] private mounts and Bash paths", result.stdout)
+        self.assertNotIn(b"[OK] OpenSSH configuration", result.stdout)
+        self.assertNotIn(b"private config dump", result.stdout + result.stderr)
+        self.assertIn(b"[WARN]", result.stderr)
+        self.assertIn(b"ownership mismatch", result.stderr)
+        self.assertIn(b"20-systemd-ssh-proxy.conf", result.stderr)
+        self.assertIn(b"pxsh -F ~/.ssh/config run", result.stderr)
+
+    def test_doctor_timeout(self):
+        self.strict_or_skip()
+        (self.root / "bin/ssh").write_text("#!/usr/bin/python3\nimport time\ntime.sleep(30)\n")
+        result = self.cli("doctor", code=1)
+        self.assertIn(b"ssh -G timed out", result.stderr)
+
+    def test_doctor_config_errors(self):
+        self.strict_or_skip()
+        ssh = self.root / "bin/ssh"
+        for error, probes in [
+            ("Bad owner or permissions on /etc/ssh/ssh_config.d/example.conf", 2),
+            ("Bad owner or permissions on /home/user/.ssh/config", 1),
+            ("Bad configuration option: Typo", 1),
+        ]:
+            with self.subTest(error=error):
+                log = self.cwd / "checks"
+                log.write_text("")
+                ssh.write_text("#!/usr/bin/python3\nimport sys\n"
+                               "with open('checks', 'a') as f: f.write('x')\n"
+                               f"sys.exit({error!r})\n")
+                result = self.cli("doctor", code=1)
+                self.assertEqual(log.read_text(), "x" * probes)
+                self.assertIn(error.encode(), result.stderr)
+                self.assertNotIn(b"Suggested:", result.stderr)
+                self.assertNotIn(b"ownership mismatch", result.stderr)
+
+    def test_doctor_explicit_config(self):
+        self.strict_or_skip()
+        config = self.root / "custom config"
+        config.write_text("Host *\n  User test\n")
+        (self.root / "bin/ssh").write_text(
+            "#!/usr/bin/python3\nimport sys\n"
+            "open('checked', 'x').close()\n"
+            f"assert sys.argv[sys.argv.index('-F') + 1] == {str(config)!r}\n"
+            "assert '-G' in sys.argv\n")
+        result = self.cli("-F", str(config), "doctor")
+        self.assertIn(b"[OK] OpenSSH configuration (strict mode)", result.stdout)
+        self.assertNotIn(b"[WARN]", result.stderr)
+
+    def test_doctor_missing_ssh(self):
+        self.env["PATH"] = str(self.cwd)
+        result = self.cli("doctor", code=1)
+        self.assertIn(b"ssh not found in PATH", result.stderr)
+        self.assertNotIn(b"[OK] OpenSSH", result.stdout)
 
     def test_absolute_path(self):
         self.strict_or_skip()

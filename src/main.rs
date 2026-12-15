@@ -33,7 +33,7 @@ const HELP: &str = r#"SSH terminals and per-session Bash forwarding on Linux
   pxsh switch HOST                   Switch the caller's target (- for previous)
   pxsh switch @N HOST                Switch assignment N (@0 is the default)
   pxsh switch --id VALUE HOST        Assign a target by scope value
-  pxsh doctor                        Check local requirements without connecting
+  pxsh [-F FILE] doctor              Check local requirements and strict SSH config
   pxsh --login                       Start a login shell
   pxsh --version                     Print the version
 
@@ -273,7 +273,7 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
             output(format_args!("{VERSION}  ·  {HELP}\n"))?
         }
         "--version" if rest.is_empty() => output(format_args!("{VERSION}\n"))?,
-        "doctor" if rest.is_empty() => return Ok(i32::from(!sys::doctor()?)),
+        "doctor" if rest.is_empty() => return Ok(i32::from(!sys::doctor(&file)?)),
         "list" if rest.is_empty() => {
             output(format_args!("{}", inventory(&Hosts::read(&file)?, false)))?
         }

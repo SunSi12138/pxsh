@@ -7,8 +7,8 @@ use std::{
     io::{self, IsTerminal, Read},
     mem::{size_of, zeroed},
     os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
-        unix::{ffi::OsStrExt, process::CommandExt},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
     process::{Command, Stdio},
@@ -424,24 +424,88 @@ pub fn probe(mut cmd: Command) -> Result<(), String> {
     }
 }
 
-pub fn doctor() -> Result<bool, String> {
-    // SAFETY: isolate the mount check in a disposable single-threaded child.
-    let pid = unsafe { c::fork() };
-    if pid < 0 {
-        return Err(os_error());
-    }
-    if pid == 0 {
-        let result = crate::platform::private_bash(None);
-        if let Err(e) = &result {
-            let _ = send(2, format!("strict mode unavailable: {e}\n").as_bytes());
+// Run the parser after installing the same mounts as a strict session.
+fn ssh_config(path: Option<&Path>, file: &str, strict: bool) -> Result<(), String> {
+    // Bound diagnostics without waiting for EOF from a wrapper's descendants.
+    let (mut errors, writer) = UnixStream::pair().map_err(|e| e.to_string())?;
+    writer.set_nonblocking(true).map_err(|e| e.to_string())?;
+    errors.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut child = Child::spawn(None, || {
+        if strict {
+            if let Err(e) = crate::platform::private_bash(None) {
+                if path.is_none() {
+                    send(2, b"[!] ssh not found in PATH\n")?;
+                }
+                return Err(format!("strict mode unavailable: {e}"));
+            }
+            send(1, b"[OK] private mounts and Bash paths\n")?;
         }
-        // SAFETY: no parent state is dropped in the child.
-        unsafe { c::_exit(i32::from(result.is_err())) }
+        let mut cmd = Command::new(path.ok_or("ssh not found in PATH")?);
+        if !file.is_empty() {
+            cmd.args(["-F", file]);
+        }
+        // Avoid hostname canonicalization and local Match exec commands.
+        cmd.args(["-G", "-T", "-o", "CanonicalizeHostname=no"])
+            .args(["--", "127.0.0.1"])
+            .env("SHELL", "/bin/false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(OwnedFd::from(writer));
+        Ok(cmd)
+    })?;
+    match child.wait_until(Duration::from_secs(3), true)? {
+        Some(0) => Ok(()),
+        None => Err("ssh -G timed out".into()),
+        Some(code) => {
+            let mut buf = [0; 8192];
+            let n = errors.read(&mut buf).unwrap_or(0);
+            let msg = String::from_utf8_lossy(&buf[..n]);
+            Err(if msg.trim().is_empty() {
+                format!("configuration check exited with status {code}")
+            } else {
+                msg.trim().to_owned()
+            })
+        }
     }
-    let mut child = Child { pid, pty: None };
-    let mut ok = child.wait(0)? == Some(0);
-    if ok {
-        crate::output(format_args!("[OK] private mounts and Bash paths\n"))?;
+}
+
+pub fn doctor(file: &str) -> Result<bool, String> {
+    let ssh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|p| p.join("ssh"))
+        .find(|p| crate::platform::executable(p));
+    if let Some(path) = &ssh {
+        crate::output(format_args!("[OK] {}\n", path.display()))?;
+    }
+    let _signals = Signals::new()?;
+    let check = |strict| ssh_config(ssh.as_deref(), file, strict);
+    let mut ok = true;
+    match check(true) {
+        Ok(()) => crate::output(format_args!("[OK] OpenSSH configuration (strict mode)\n"))?,
+        Err(_) if ssh.is_none() => ok = false, // Child::spawn reported the missing client.
+        Err(e) => {
+            let system_error = file.is_empty()
+                && e.lines().any(|line| {
+                    line.starts_with("Bad owner or permissions on /etc/ssh/ssh_config.d/")
+                        || line == "Bad owner or permissions on /etc/ssh/ssh_config"
+                });
+            // Only blame the namespace if the same configuration works outside it.
+            if system_error && check(false).is_ok() {
+                send(
+                    2,
+                    b"[WARN] System SSH configuration ownership mismatch in strict mode\n",
+                )?;
+                send(2, format!("       {e}\n").as_bytes())?;
+                send(2, b"       Suggested: pxsh -F ~/.ssh/config run HOST ... (skips system configuration)\n")?;
+            } else {
+                ok = false;
+                let context = if system_error {
+                    "inside and outside strict mode"
+                } else {
+                    "in strict mode"
+                };
+                send(2, format!("[!] Check failed {context}: {e}\n").as_bytes())?;
+            }
+        }
     }
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty initializes two fresh descriptors on success.
@@ -460,15 +524,6 @@ pub fn doctor() -> Result<bool, String> {
     } else {
         ok = false;
         let _ = send(2, "[!] PTY unavailable\n".as_bytes());
-    }
-    if let Some(path) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|p| p.join("ssh"))
-        .find(|p| crate::platform::executable(p))
-    {
-        crate::output(format_args!("[OK] {}\n", path.display()))?;
-    } else {
-        ok = false;
-        let _ = send(2, "[!] ssh not found in PATH\n".as_bytes());
     }
     Ok(ok)
 }
