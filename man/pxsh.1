@@ -1,0 +1,226 @@
+.TH PXSH 1 "2026-12-15" "pxsh 0.7.0" "User Commands"
+.SH NAME
+pxsh \- switch SSH terminals and forward Bash calls from local programs
+.SH SYNOPSIS
+.B pxsh
+[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR] [\fIHOST\fR]
+.br
+.B pxsh
+[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR]
+.B run
+[\fB\-\-path\fR] \fIHOST\fR
+.br
+.B pxsh
+[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR]
+.B run
+[\fB\-\-path\fR] [\fB\-\-follow\fR] \fIHOST PROGRAM\fR [\fIARG\fR ...]
+.br
+.B pxsh
+[\fB\-F\fR \fIFILE\fR]
+.B exec
+[\fB\-t\fR|\fB\-T\fR]
+.I HOST COMMAND
+.br
+.B pxsh
+[\fB\-F\fR \fIFILE\fR]
+.B list
+.br
+.B pxsh switch
+[\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR] \fIHOST\fR
+.br
+.B pxsh
+\fBstatus\fR | \fBdoctor\fR | \fB\-\-login\fR | \fB\-\-help\fR | \fB\-\-version\fR
+.SH DESCRIPTION
+With a host argument,
+.B pxsh
+opens an interactive OpenSSH terminal.
+Use an SSH alias, hostname or \fIuser@host\fR.
+The reserved name \fBlocal\fR opens a local Bash terminal.
+Without a host, pxsh uses the configured default or \fBlocal\fR.
+Each terminal has independent targets.
+.PP
+If an SSH alias matches a command name, open \fBpxsh local\fR
+and switch to the alias there.
+For example, type \fBpxsh switch status\fR to reach a host named
+\fBstatus\fR.
+.SH COMMANDS
+.TP
+\fBrun\fR \fIHOST\fR [\fIPROGRAM\fR [\fIARG\fR ...]]
+Start a local program.
+Omit \fIPROGRAM\fR to start a local Bash shell.
+New Bash invocations from that process use \fIHOST\fR.
+For example, in \fBpxsh run build\fR, \fBhostname\fR runs locally
+and \fBbash \-c hostname\fR runs on build.
+Switching affects future calls only.
+.TP
+\fBexec\fR [\fB\-t\fR|\fB\-T\fR] \fIHOST COMMAND\fR
+Pass one command string unchanged to SSH.
+The remote shell interprets it.
+Quote the entire command for the local shell.
+The target must be remote.
+.TP
+.B list
+List \fBlocal\fR and explicit SSH host aliases.
+The list skips patterns and does not evaluate Match conditions.
+.TP
+.B status
+Show the current target and any assignments by scope.
+.TP
+\fBswitch\fR [\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR] \fIHOST\fR
+Change the target for the caller's scope or the session default.
+Select a scope by number or use \fB\-\-id\fR to assign a value
+even before its first Bash call.
+Use \fB@0\fR for the default and \fB\-\fR as the host to return
+to the previous target.
+.TP
+.B doctor
+Check local SSH, pseudo-terminal and private mount support offline.
+.SH REMOTE TERMINALS
+Direct SSH terminals honor the OpenSSH \fBRequestTTY\fR setting.
+For \fBexec\fR and forwarded Bash, pxsh requests a remote pseudo-terminal
+when standard input, output and error are all terminals.
+OpenSSH propagates window sizes and resize events.
+Redirecting any stream disables automatic allocation.
+A pseudo-terminal combines standard output and error and can transform bytes.
+Use \fBexec \-T\fR for binary output or separate error capture.
+.SH OPTIONS
+.TP
+.BR \-t ", " \-T
+After \fBexec\fR, force or disable a remote pseudo-terminal, respectively.
+.TP
+.BI "\-F " FILE
+Read SSH aliases from \fIFILE\fR and pass it to OpenSSH.
+.TP
+.BI "\-\-scope " NAME
+Group Bash calls by the value of environment variable \fINAME\fR.
+Place this option before the host or the \fBrun\fR command.
+.TP
+.B \-\-path
+For \fBrun\fR, use only \fBPATH\fR and \fBSHELL\fR to forward Bash.
+Absolute paths still invoke local programs.
+.TP
+.B \-\-follow
+For \fBrun\fR with a program, wait for background descendants after
+their launcher exits successfully.
+This mode skips interactive input handling and cannot adopt an existing service.
+Stop the entire service group to stop detached processes.
+.PP
+Both \fB\-\-path\fR and \fB\-\-follow\fR may precede \fBrun\fR
+or follow it before \fIHOST\fR.
+.TP
+.B \-\-login
+Start in login shell mode.
+On a local interactive login, try the SSH alias \fBpxsh\-default\fR
+if no default environment variable is set.
+If connection fails, choose \fBretry\fR, \fBlocal\fR or \fBexit\fR.
+Incoming SSH and noninteractive login invocations use local Bash.
+.TP
+.BR \-h ", " \-\-help
+Print usage.
+.TP
+.B \-\-version
+Print the version.
+.SH INTERACTIVE COMMANDS
+In an interactive pxsh terminal, type any of the following commands
+at the start of a fresh input line and press Enter.
+pxsh handles these lines locally even during an SSH session.
+The remote host needs no pxsh installation.
+Quotes group arguments without shell expansion.
+.TP
+\fBpxsh switch\fR [\fB@\fR\fIN\fR] [\fIHOST\fR|\fB\-\fR]
+Without a host, open the selection menu.
+A host alone changes the default.
+Switching interactive terminals preserves the previous terminal.
+.TP
+\fBpxsh switch \-\-id\fR \fIVALUE HOST\fR
+Assign a target to a specific scope value.
+.TP
+\fBpxsh local\fR [\fB\-\-path\fR] \fIPROGRAM\fR [\fIARG\fR ...]
+From a direct or login terminal, start a local program with Bash
+forwarding to the current target.
+Confirm with \fBy\fR at the \fB[y/N]\fR prompt.
+The default is to cancel.
+Return to the terminal when the program exits.
+.TP
+\fBpxsh scope\fR [\fINAME\fR|\fBoff\fR]
+Show, set or disable grouping.
+Changing the name or disabling grouping clears all numbered assignments
+except the default.
+.TP
+.BR "pxsh list" ", " "pxsh status" ", " "pxsh help"
+Show hosts, assignments or interactive commands.
+.TP
+.B pxsh exit
+End the session and close its terminals.
+.PP
+Type a leading space to pass one of these lines to the foreground program.
+Other commands, including \fBpxsh run\fR and \fBpxsh exec\fR,
+pass through to the current shell.
+pxsh suspends recognition during bracketed paste and on the alternate screen.
+It cannot identify password prompts, here-documents or other input contexts.
+.SH SCOPES
+An unset or empty variable selects \fB@0\fR.
+Each new value inherits the default target on first use and keeps
+its own target thereafter.
+Assignments expire with the session.
+Use nonsecret UTF\-8 identifiers of up to 256 bytes without whitespace
+or control characters.
+Up to 1024 values are stored and shown by \fBstatus\fR.
+.PP
+The \fBstatus\fR and \fBswitch\fR commands use the inherited session.
+Outside a session they require exactly one scoped background service
+in the user's runtime directory.
+Without a scope value there, switch explicitly with \fB@0\fR,
+\fB@\fR\fIN\fR or \fB\-\-id\fR.
+.SH LIMITATIONS
+By default, forwarding covers \fBPATH\fR, \fBSHELL\fR,
+\fI/bin/bash\fR and \fI/usr/bin/bash\fR using private Linux user
+and mount namespaces.
+If setup fails, forwarding stops.
+Direct file access and other executables remain local.
+.PP
+Forwarding requires remote Bash and a shell that accepts POSIX quoting.
+Each call starts independently, without copying local scripts,
+working directories or shell state.
+Explicit commands, connection checks and forwarded calls require
+noninteractive SSH authentication and override \fBRemoteCommand\fR.
+A failed remote command is never retried locally.
+.SH ENVIRONMENT
+.TP
+.B PXSH_DEFAULT
+Default host for interactive startup.
+.TP
+.B PXSH_SESSION_DIR
+Session directory inherited by local programs.
+Preserve this variable in child processes.
+.TP
+.B PXSH_CONTROL_DIR
+Session directory for local terminals without Bash forwarding.
+.SH FILES
+.TP
+.I ~/.ssh/config
+Default user SSH configuration.
+.TP
+.I $XDG_RUNTIME_DIR/pxsh
+Session data, falling back to \fI$XDG_CACHE_HOME/pxsh\fR
+or \fI~/.cache/pxsh\fR.
+.SH EXIT STATUS
+Normally the status of the program or SSH, or 128 plus the signal number.
+The \fBdoctor\fR command returns 1 for failed checks.
+pxsh reports errors with 125 and child startup failures with 126.
+With \fB\-\-follow\fR, a successful launcher must leave a live descendant
+or pxsh returns 125.
+.SH EXAMPLES
+.nf
+pxsh build
+pxsh exec build 'cd /srv/app && git status'
+pxsh exec \-t build 'top'
+pxsh run build
+pxsh \-\-scope TASK_ID run local myclient
+.fi
+.SH SEE ALSO
+.BR bash (1),
+.BR ssh (1),
+.BR ssh_config (5),
+.BR mount_namespaces (7),
+.BR user_namespaces (7)

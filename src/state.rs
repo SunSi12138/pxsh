@@ -2,8 +2,9 @@ use crate::hosts;
 use std::{
     env,
     ffi::{CString, OsString},
-    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
+    os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -38,20 +39,21 @@ pub fn runtime_root() -> Result<PathBuf, String> {
         None => {
             let cache = absolute_env("XDG_CACHE_HOME")
                 .or_else(|| absolute_env("HOME").map(|home| home.join(".cache")))
-                .ok_or("HOME 未设置为绝对路径")?;
-            fs::create_dir_all(&cache).map_err(|e| format!("创建缓存目录: {e}"))?;
+                .ok_or("set HOME to an absolute path")?;
+            fs::create_dir_all(&cache)
+                .map_err(|e| format!("cannot create cache directory: {e}"))?;
             cache
         }
     };
     let dir = base.join("pxsh");
     if let Err(e) = DirBuilder::new().mode(0o700).create(&dir) {
         if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(format!("创建会话根目录: {e}"));
+            return Err(format!("cannot create session root: {e}"));
         }
     }
     if !private_dir(&dir) {
         return Err(format!(
-            "会话目录须由自己持有且权限为 0700: {}",
+            "session directory must be owned by you and have mode 0700: {}",
             dir.display()
         ));
     }
@@ -70,7 +72,7 @@ pub fn select() -> Result<Selection, String> {
     {
         let dir = PathBuf::from(path);
         if !dir.is_absolute() || !dir.join("live").is_file() {
-            return Err("当前 pxsh 会话无效或已结束".into());
+            return Err("current pxsh session is invalid or has ended".into());
         }
         return Ok(Selection { dir, current: true });
     }
@@ -81,14 +83,27 @@ pub fn select() -> Result<Selection, String> {
             continue;
         }
         if only.is_some() {
-            return Err("存在多个后台服务，无法自动选择，请在目标会话内操作".into());
+            return Err("multiple services found. Run this inside the target session".into());
         }
         only = Some(dir);
     }
     Ok(Selection {
-        dir: only.ok_or("没有启用 scope 的后台服务，请在当前 pxsh 会话内操作")?,
+        dir: only.ok_or("no scoped service found. Run this inside a pxsh session")?,
         current: false,
     })
+}
+
+fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: the borrowed file keeps its descriptor open throughout flock.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 fn lock(path: &Path, wait: bool) -> io::Result<File> {
@@ -100,19 +115,16 @@ fn lock(path: &Path, wait: bool) -> io::Result<File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    if wait {
-        file.lock()?;
-    } else {
-        file.try_lock()?;
-    }
+    let flags = if wait { 0 } else { libc::LOCK_NB };
+    flock(&file, libc::LOCK_EX | flags)?;
     Ok(file)
 }
 
 pub fn update_lock(dir: &Path) -> Result<File, String> {
     if !private_dir(dir) {
-        return Err("会话不存在或目录权限不正确".into());
+        return Err("session directory is missing or has invalid permissions".into());
     }
-    lock(&dir.join("update"), true).map_err(|e| format!("锁定会话: {e}"))
+    lock(&dir.join("update"), true).map_err(|e| format!("cannot lock session: {e}"))
 }
 
 pub struct Runtime {
@@ -122,7 +134,7 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new() -> Result<Self, String> {
-        Self::create(&runtime_root()?).map_err(|e| format!("创建会话: {e}"))
+        Self::create(&runtime_root()?).map_err(|e| format!("cannot create session: {e}"))
     }
 
     fn create(root: &Path) -> io::Result<Self> {
@@ -171,7 +183,7 @@ pub struct State {
 
 const MAX_STATE: usize = 1024 * 1024;
 const MAX_SCOPES: usize = 1024;
-// 旧会话中的 local 是 SSH 别名，不能被新版转发器解释为本机。
+// Earlier formats used "local" as an SSH alias. Never reinterpret it as this host.
 const FORMAT: &str = "pxsh/2\n";
 const SCOPED: &str = "pxsh/3\n";
 
@@ -213,7 +225,7 @@ impl State {
         let name = match name {
             "off" => "",
             s if valid_name(s) => s,
-            _ => return Err("scope 需要有效的环境变量名".into()),
+            _ => return Err("scope requires a valid environment variable name".into()),
         };
         if name != self.scope {
             self.scope = name.into();
@@ -256,11 +268,11 @@ impl State {
             return Ok(id);
         }
         if !valid_value(value) {
-            return Err("scope 标识须为不含空白和控制字符的 UTF-8，最长 256 字节".into());
+            return Err("scope ID must be 1-256 UTF-8 bytes without whitespace or controls".into());
         }
         let id = self.routes.len();
         if id > MAX_SCOPES {
-            return Err("会话标识数量已达上限".into());
+            return Err("too many scope IDs".into());
         }
         self.routes.push(Route {
             value: value.into(),
@@ -280,7 +292,7 @@ impl State {
         value
             .into_string()
             .map(Some)
-            .map_err(|_| "scope 标识需要 UTF-8".into())
+            .map_err(|_| "scope ID must be UTF-8".into())
     }
 
     pub fn destination(dir: &Path) -> Result<(String, String), String> {
@@ -323,45 +335,52 @@ impl State {
 
     pub fn load(dir: &Path) -> Result<Self, String> {
         if !private_dir(dir) {
-            return Err("会话不存在或目录权限不正确".into());
+            return Err("session directory is missing or has invalid permissions".into());
         }
         let mut reader = OpenOptions::new();
         reader
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let live = reader.open(dir.join("live")).map_err(|_| "会话已结束")?;
-        if !matches!(live.try_lock_shared(), Err(TryLockError::WouldBlock)) {
-            return Err("会话已结束".into());
+        let live = match reader.open(dir.join("live")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err("session has ended".into()),
+            Err(e) => return Err(format!("cannot open session lock: {e}")),
+        };
+        // Only a conflicting exclusive lock proves the session is still alive.
+        match flock(&live, libc::LOCK_SH | libc::LOCK_NB) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(()) => return Err("session has ended".into()),
+            Err(e) => return Err(format!("cannot check session lock: {e}")),
         }
         let mut data = String::with_capacity(256);
         reader
             .open(dir.join("state"))
             .and_then(|file| file.take(MAX_STATE as u64 + 1).read_to_string(&mut data))
-            .map_err(|e| format!("读取会话: {e}"))?;
+            .map_err(|e| format!("cannot read session state: {e}"))?;
         if data.len() > MAX_STATE || data.contains(['\0', '\r']) {
-            return Err("会话记录无效".into());
+            return Err("invalid session state".into());
         }
         let scoped = data.starts_with(SCOPED);
         let mut fields = data
             .strip_prefix(if scoped { SCOPED } else { FORMAT })
-            .ok_or("会话版本不兼容，请退出旧会话后重新启动 pxsh")?
+            .ok_or("incompatible session version. Exit the old session and restart pxsh")?
             .split_terminator('\n');
-        let mut next = || fields.next().ok_or("会话记录不完整");
+        let mut next = || fields.next().ok_or("incomplete session state");
         let mut state = State::new(next()?.into(), next()?.into());
         state.routes[0].previous = next()?.into();
         if scoped {
             state.scope = next()?.into();
             if state.scope.is_empty() {
-                return Err("会话记录无效".into());
+                return Err("invalid session state".into());
             }
             state.service = match next()? {
                 "service" => true,
                 "tty" => false,
-                _ => return Err("会话记录无效".into()),
+                _ => return Err("invalid session state".into()),
             };
             while let Ok(value) = next() {
                 if state.routes.len() > MAX_SCOPES {
-                    return Err("会话记录无效".into());
+                    return Err("invalid session state".into());
                 }
                 state.routes.push(Route {
                     value: value.into(),
@@ -371,15 +390,15 @@ impl State {
             }
         }
         if !state.valid() || fields.next().is_some() {
-            return Err("会话记录无效".into());
+            return Err("invalid session state".into());
         }
         Ok(state)
     }
 
-    // 仅在新会话初始化或持有 update_lock 时调用。读者只会看到完整的快照。
+    // Save only at startup or under update_lock. Readers see a complete snapshot.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         if !self.valid() || self.file.contains(['\0', '\r', '\n']) {
-            return Err("会话配置含无效字符".into());
+            return Err("invalid session configuration".into());
         }
         let scoped = !self.scope.is_empty();
         let mut data = String::with_capacity(256);
@@ -401,26 +420,79 @@ impl State {
             }
         }
         if data.len() > MAX_STATE {
-            return Err("会话记录无效".into());
+            return Err("session state exceeds 1 MiB".into());
         }
         let tmp = dir.join("state.new");
-        // 先清除上次中途退出的写入者遗留的临时文件，再以独占方式新建。
+        // Remove stale temporary files left by an interrupted writer.
         let _ = fs::remove_file(&tmp);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)
-            .map_err(|e| format!("创建会话记录: {e}"))?;
+            .map_err(|e| format!("cannot create session state: {e}"))?;
         file.write_all(data.as_bytes())
             .and_then(|_| fs::rename(&tmp, dir.join("state")))
-            .map_err(|e| format!("更新会话: {e}"))
+            .map_err(|e| format!("cannot update session state: {e}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_lock_lasts_until_the_last_descriptor_closes() {
+        let run = Runtime::create(&env::temp_dir()).unwrap();
+        let path = run.dir.join("update");
+        let guard = update_lock(&run.dir).unwrap();
+        let duplicate = guard.try_clone().unwrap();
+        drop(guard);
+        assert_eq!(
+            lock(&path, false).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(duplicate);
+        let _guard = lock(&path, false).unwrap();
+    }
+
+    #[test]
+    fn session_requires_a_live_exclusive_lock() {
+        let run = Runtime::create(&env::temp_dir()).unwrap();
+        State::new(String::new(), "dev".into())
+            .save(&run.dir)
+            .unwrap();
+        assert!(State::load(&run.dir).is_ok());
+        let path = run.dir.join("live");
+        fs::rename(&path, run.dir.join("held")).unwrap();
+        assert_eq!(
+            State::load(&run.dir).err().as_deref(),
+            Some("session has ended")
+        );
+        let stale = File::create_new(&path).unwrap();
+        flock(&stale, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        assert_eq!(
+            State::load(&run.dir).err().as_deref(),
+            Some("session has ended")
+        );
+    }
+
+    #[test]
+    fn lock_symlinks_are_rejected() {
+        let run = Runtime::create(&env::temp_dir()).unwrap();
+        let path = run.dir.join("live");
+        fs::rename(&path, run.dir.join("held")).unwrap();
+        symlink("held", &path).unwrap();
+        let error = State::load(&run.dir).err().unwrap();
+        assert!(error.starts_with("cannot open session lock"));
+        symlink("held", run.dir.join("update")).unwrap();
+        assert_eq!(
+            lock(&run.dir.join("update"), false)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+    }
 
     #[test]
     fn scoped_service_roundtrip() {

@@ -34,7 +34,7 @@ fn system_bash() -> Result<&'static Path, String> {
     BASH.into_iter()
         .map(Path::new)
         .find(|path| executable(path))
-        .ok_or_else(|| "系统没有可执行的标准 Bash".into())
+        .ok_or_else(|| "no executable Bash in the standard locations".into())
 }
 
 // 在普通登录环境使用系统 Bash。在严格模式内，系统入口已被本程序覆盖，
@@ -48,7 +48,7 @@ pub fn native_bash(session: Option<&Path>, login: bool) -> Result<Command, Strin
     let target = fs::metadata(path).map_err(|e| e.to_string())?;
     let this = fs::metadata(SELF).map_err(|e| e.to_string())?;
     if (target.dev(), target.ino()) == (this.dev(), this.ino()) {
-        return Err("本地 Bash 入口指向 pxsh，已停止递归调用".into());
+        return Err("local Bash resolves to pxsh, refusing recursion".into());
     }
     let mut cmd = Command::new(path);
     cmd.arg0(if login { "-bash" } else { "bash" });
@@ -61,7 +61,8 @@ pub fn native_bash(session: Option<&Path>, login: bool) -> Result<Command, Strin
 }
 
 fn bind(src: &Path, dest: &Path) -> Result<(), String> {
-    let name = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| "挂载路径包含 NUL");
+    let name =
+        |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| "mount path contains NUL");
     let src = name(src)?;
     let dest = name(dest)?;
     // SAFETY: 路径在调用期间有效，MS_BIND 不使用文件系统类型和数据指针。
@@ -74,7 +75,7 @@ fn bind(src: &Path, dest: &Path) -> Result<(), String> {
             ptr::null(),
         )
     };
-    check(rc, "挂载私有 Bash")
+    check(rc, "bind mount private Bash")
 }
 
 fn proc_write(path: &str, text: &str) -> Result<(), String> {
@@ -97,13 +98,13 @@ fn drop_caps() -> Result<(), String> {
             zero,
         )
     };
-    check(rc, "禁止获取额外权限")?;
+    check(rc, "set no_new_privs")?;
     // Linux capability ABI v3，头部为版本、当前线程，数据为两组 3 个 u32。
     let mut header = [0x2008_0522u32, 0];
     let empty = [0u32; 6];
     // SAFETY: 两个缓冲区大小和对齐满足 capset，内核可回写版本号。
     let rc = unsafe { libc::syscall(libc::SYS_capset, header.as_mut_ptr(), empty.as_ptr()) };
-    check(rc as libc::c_int, "清除临时命名空间能力")
+    check(rc as libc::c_int, "drop temporary namespace capabilities")
 }
 
 /// 发生错误时调用者必须退出当前子进程，不能继续执行本地命令。
@@ -119,7 +120,7 @@ pub fn private_bash(local_bash: Option<&Path>) -> Result<(), String> {
             libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS),
         )
     };
-    check(rc, "创建私有用户和挂载命名空间")?;
+    check(rc, "create private user and mount namespaces")?;
     proc_write("/proc/self/setgroups", "deny")?;
     proc_write("/proc/self/uid_map", &format!("{uid} {uid} 1\n"))?;
     proc_write("/proc/self/gid_map", &format!("{gid} {gid} 1\n"))?;
@@ -133,7 +134,7 @@ pub fn private_bash(local_bash: Option<&Path>) -> Result<(), String> {
             ptr::null(),
         )
     };
-    check(rc, "设置私有挂载")?;
+    check(rc, "make mounts private")?;
     if let Some(dest) = local_bash {
         bind(bash, dest)?;
     }
@@ -148,7 +149,7 @@ pub fn private_bash(local_bash: Option<&Path>) -> Result<(), String> {
         if !same(&info) {
             bind(&source, Path::new(path))?;
             if !fs::metadata(path).as_ref().is_ok_and(same) {
-                return Err(format!("无法验证私有 Bash 入口 {path}"));
+                return Err(format!("cannot verify private Bash entry {path}"));
             }
         }
     }
@@ -190,9 +191,9 @@ pub fn configure_local(
     let bin = run.dir.join("bin");
     let path =
         env::join_paths(std::iter::once(bin.clone()).chain(env::split_paths(&original_path)))
-            .map_err(|_| "会话路径包含 PATH 分隔符")?;
+            .map_err(|_| "session path contains the PATH separator")?;
     let saved = run.dir.join("original-bash");
-    // use 的外层 Bash 必须从挂载前保留的入口启动，子进程才使用转发入口。
+    // Start the outer shell from the saved Bash so only its children use the shim.
     let local_bash = || -> Result<Command, String> {
         let path = if path_only { system_bash()? } else { &saved };
         let mut cmd = Command::new(path);
@@ -201,7 +202,7 @@ pub fn configure_local(
     };
     let mut command = match local {
         Local::Shell => local_bash()?,
-        Local::Program([]) => return Err("缺少本地程序".into()),
+        Local::Program([]) => return Err("missing local program".into()),
         Local::Program([program, args @ ..]) => {
             let mut cmd = if let Some(script) = bash_launcher(program, &original_path) {
                 let mut cmd = local_bash()?;
@@ -222,12 +223,12 @@ pub fn configure_local(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&saved)
-            .map_err(|e| format!("创建本地 Bash 占位文件: {e}"))?;
+            .map_err(|e| format!("create Bash placeholder: {e}"))?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return Err("本地 Bash 占位文件类型无效".into());
+            return Err("invalid Bash placeholder type".into());
         }
         private_bash(Some(&saved)).map_err(|e| {
-            format!("{e}。已停止。显式使用 --path 只转发 PATH 与 SHELL，绝对路径仍在本机")
+            format!("{e}. Stopped. With --path only PATH and SHELL are forwarded. Absolute paths run locally")
         })?;
     }
     command

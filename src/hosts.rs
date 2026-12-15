@@ -44,14 +44,16 @@ impl Hosts {
     // 旧版允许把 local 作为 SSH 别名，升级后不能静默改为本机执行。
     pub fn check_local(file: &str, target: &str) -> Result<(), String> {
         if target == crate::LOCAL && Self::read(file)?.local_alias {
-            return Err("SSH 配置中已有 Host local，请为该主机换一个别名后再使用本机模式".into());
+            return Err(
+                "SSH config already defines Host local, rename it before using local mode".into(),
+            );
         }
         Ok(())
     }
 
     pub fn target(name: &str) -> Result<String, String> {
         if !valid(name) {
-            return Err("无效的 SSH 目标，请使用 Host 别名或 user@host".into());
+            return Err("invalid SSH target, use a Host alias or user@host".into());
         }
         Ok(name.into())
     }

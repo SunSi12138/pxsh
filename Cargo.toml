@@ -1,8 +1,9 @@
 [package]
 name = "pxsh"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.85"
+license = "MIT"
 description = "Per-terminal SSH sessions and remote Bash forwarding for Linux"
 repository = "https://github.com/SunSi12138/pxsh"
 publish = false

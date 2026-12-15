@@ -1,0 +1,32 @@
+pkgname=pxsh
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Per-terminal SSH sessions and remote Bash forwarding'
+arch=('x86_64' 'aarch64')
+url='https://github.com/SunSi12138/pxsh'
+license=('MIT')
+depends=('bash' 'gcc-libs' 'glibc' 'openssh')
+makedepends=('cargo')
+checkdepends=('python')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('@SHA256@')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    make native CARGO_FLAGS=--frozen
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    make test-native CARGO_FLAGS=--frozen
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    make install-native CARGO_FLAGS=--frozen PREFIX=/usr DESTDIR="$pkgdir"
+}

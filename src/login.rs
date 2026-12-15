@@ -19,8 +19,8 @@ pub fn shell_invocation(args: &[OsString]) -> bool {
         None if args.is_empty() => env::var_os("SHELL")
             .is_some_and(|p| Path::new(&p).file_name().is_some_and(|n| n == "pxsh")),
         Some(
-            "-c" | "-lc" | "-cl" | "-s" | "-l" | "--login" | "-i" | "-il" | "-li" | "--noprofile"
-            | "--norc",
+            "-c" | "-lc" | "-cl" | "-ic" | "-ci" | "-s" | "-l" | "--login" | "-i" | "-il" | "-li"
+            | "--noprofile" | "--norc",
         ) => true,
         _ => false,
     }
@@ -28,7 +28,10 @@ pub fn shell_invocation(args: &[OsString]) -> bool {
 
 fn native(args: &[OsString], login: bool) -> Result<i32, String> {
     let mut bash = platform::native_bash(None, login)?;
-    Err(format!("无法启动本地 Bash: {}", bash.args(args).exec()))
+    Err(format!(
+        "cannot start local Bash: {}",
+        bash.args(args).exec()
+    ))
 }
 
 pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
@@ -53,13 +56,17 @@ pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
         };
         match target.and_then(|host| session::run(String::new(), host, session::Mode::Login, None))
         {
-            Ok(code @ (126 | 255)) => {
-                sys::send(2, format!("pxsh: 终端启动或连接失败 ({code})\n").as_bytes())?
-            }
+            Ok(code @ (126 | 255)) => sys::send(
+                2,
+                format!("pxsh: terminal or connection failed ({code})\n").as_bytes(),
+            )?,
             Ok(code) => return Ok(code),
             Err(e) if rescue => {
                 // 明确选择本机后，会话目录不可写时仍可进入原生 Bash 修复。
-                sys::send(2, format!("pxsh: {e}，启动独立本地 Bash\n").as_bytes())?;
+                sys::send(
+                    2,
+                    format!("pxsh: {e}, starting standalone local Bash\n").as_bytes(),
+                )?;
                 return native(&[], true);
             }
             Err(e) => sys::send(2, format!("pxsh: {e}\n").as_bytes())?,
@@ -70,7 +77,7 @@ pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
             libc::tcflush(0, libc::TCIFLUSH);
         }
         rescue = loop {
-            sys::send(2, "输入 local 进入本机，retry 重试，exit 退出> ".as_bytes())?;
+            sys::send(2, "Choose local, retry or exit> ".as_bytes())?;
             let mut line = String::new();
             if io::stdin()
                 .read_line(&mut line)

@@ -1,4 +1,5 @@
 mod hosts;
+mod input;
 mod login;
 mod platform;
 mod remote;
@@ -22,30 +23,32 @@ use std::{
 
 const VERSION: &str = concat!("pxsh ", env!("CARGO_PKG_VERSION"));
 const LOCAL: &str = "local";
-const HELP: &str = r#"Linux SSH 会话切换
-  pxsh [enter] [HOST]                     进入 SSH 终端，local 进入本机
-  pxsh --login                            登录模式，支持 SSH 别名 pxsh-default
-  pxsh use [--path] [HOST]                打开本地终端，后续 Bash 调用使用当前目标
-  pxsh list                               列出本机和 SSH 配置中的具体 Host
-  pxsh exec HOST 'COMMAND'                在远端执行一条命令
-  pxsh run [--path] [--follow] HOST -- PROGRAM [ARGS...]
-                                          本地启动程序，后续 Bash 调用走 SSH
-                                          --follow 保持会话直到派生的后台进程退出
-  pxsh status                             查看当前会话或后台服务的目标
-  pxsh switch HOST                        按当前会话的 scope 变量值选择对话
-  pxsh switch @1 HOST                     按编号切换对话，@0 表示默认目标
-  pxsh switch --id VALUE HOST             按标识切换或预先分配目标
-  pxsh doctor                             检查严格模式与终端依赖，不连接远端
+const HELP: &str = r#"SSH terminals and per-session Bash forwarding on Linux
 
-交互启动时若未配置默认目标，直接进入 local。按 Ctrl+] 输入 switch 选择环境。
-enter 和 use 省略 HOST 时优先使用 PXSH_DEFAULT。-F FILE 指定 OpenSSH 配置。
-enter 沿用 SSH 登录配置，exec 把命令原样交给 SSH。exit 退出当前终端。
-按 Ctrl+] 打开控制栏，支持 switch local、switch HOST、switch -、local PROGRAM、exit。
-在命令前加 --scope NAME 或在控制栏输入 scope NAME，按环境变量值区分 Bash 调用。
-status 查看编号，switch @1 HOST 切换，scope off 关闭。例 pxsh --scope TASK_ID use dev。
-status 和 switch 优先使用当前会话，在外部自动选择唯一启用 scope 的后台服务。
-默认用私有挂载转发 Bash。--path 仅覆盖 PATH 与 SHELL，绝对路径仍在本机。
-本地程序的直接文件操作及其他进程调用仍在本机。"#;
+  pxsh [HOST]                        Open a terminal (default: local)
+  pxsh run HOST [PROGRAM [ARGS...]]  Start a local program or shell, forward Bash to HOST
+  pxsh exec [-t|-T] HOST 'COMMAND'   Run one command over SSH
+  pxsh list                          List local and configured SSH hosts
+  pxsh status                        Show the target and any scoped assignments
+  pxsh switch HOST                   Switch the caller's target (- for previous)
+  pxsh switch @N HOST                Switch assignment N (@0 is the default)
+  pxsh switch --id VALUE HOST        Assign a target by scope value
+  pxsh doctor                        Check local requirements without connecting
+  pxsh --login                       Start a login shell
+  pxsh --version                     Print the version
+
+Options before the command or between run and HOST:
+  -F FILE       Use this OpenSSH configuration
+  --scope NAME  Separate Bash targets by environment variable
+  --path        Forward via PATH and SHELL only (run, absolute paths stay local)
+  --follow      Wait for background descendants (run with a program, no prompt)
+
+exec and forwarded Bash request a remote PTY when all three streams are terminals.
+Use exec -t to force a PTY or exec -T to disable it.
+
+In an interactive session, type pxsh switch, pxsh status or pxsh help at line start.
+A leading space passes the line to the foreground program.
+Direct file operations by local programs stay local. See pxsh(1) for details."#;
 
 fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Command {
     let mut ssh = Command::new("ssh");
@@ -63,7 +66,7 @@ fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Command {
         ]);
         ssh.args([if tty { "-tt" } else { "-T" }, "--", host, command]);
     } else {
-        // enter 由 OpenSSH 处理 RemoteCommand、RequestTTY 等登录配置。
+        // Let OpenSSH handle RemoteCommand and RequestTTY for direct terminals.
         ssh.args(["--", host]);
     }
     ssh
@@ -72,9 +75,9 @@ fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Command {
 fn inventory(hosts: &Hosts, numbered: bool) -> String {
     use fmt::Write;
     let mut text = String::from(if numbered {
-        "0) local  (本机)\n"
+        "0) local  (this machine)\n"
     } else {
-        "local  (本机)\n"
+        "local  (this machine)\n"
     });
     for (i, t) in hosts.list().iter().enumerate() {
         if numbered {
@@ -86,7 +89,7 @@ fn inventory(hosts: &Hosts, numbered: bool) -> String {
 }
 fn select(hosts: &Hosts, input: &str) -> Result<String, String> {
     if input.is_empty() {
-        return Err("未选择目标".into());
+        return Err("no target selected".into());
     }
     if input == "0" {
         return Ok(LOCAL.into());
@@ -100,19 +103,15 @@ fn select(hosts: &Hosts, input: &str) -> Result<String, String> {
         .and_then(|n| n.checked_sub(1))
         .and_then(|i| hosts.list().get(i))
         .cloned()
-        .ok_or_else(|| "无效序号".into())
+        .ok_or_else(|| "invalid selection".into())
 }
 fn default_host(login: bool) -> Result<String, String> {
-    for key in ["PXSH_DEFAULT", "RENV_DEFAULT"] {
-        if let Some(s) = env::var_os(key) {
-            if !s.is_empty() {
-                return Hosts::target(s.to_str().ok_or("默认目标需要 UTF-8")?);
-            }
-        }
+    if let Some(s) = env::var_os("PXSH_DEFAULT").filter(|s| !s.is_empty()) {
+        return Hosts::target(s.to_str().ok_or("PXSH_DEFAULT must be UTF-8")?);
     }
     // 不能让没有明确目标的管道命令因交互默认值变化而在本机运行。
     if !io::stdin().is_terminal() {
-        return Err("请指定目标 Host 或设置 PXSH_DEFAULT".into());
+        return Err("specify a host or set PXSH_DEFAULT".into());
     }
     if login && Hosts::read("")?.list().iter().any(|h| h == "pxsh-default") {
         return Ok("pxsh-default".into());
@@ -123,23 +122,26 @@ fn default_host(login: bool) -> Result<String, String> {
 fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
     let dir = env::var_os("PXSH_SESSION_DIR")
         .map(PathBuf::from)
-        .ok_or("没有活动会话，拒绝在本机执行")?;
+        .ok_or("no active session, refusing to run locally")?;
     let (file, target) = State::destination(&dir)?;
     if target == LOCAL {
         let mut bash = platform::native_bash(Some(&dir), login)?;
-        return Err(format!("无法启动本地 Bash: {}", bash.args(args).exec()));
+        return Err(format!(
+            "cannot start local Bash: {}",
+            bash.args(args).exec()
+        ));
     }
     let mut args = utf8(args)?;
     if login {
         args.insert(0, "-l".into());
     }
-    let (line, tty) = remote::bash(&args)?;
-    let mut cmd = ssh(&file, &target, Some((&line, tty)));
+    let line = remote::bash(&args)?;
+    let mut cmd = ssh(&file, &target, Some((&line, sys::interactive())));
     // Keep the session shim out of OpenSSH's local helpers.
     if let Some(path) = env::var_os("PATH") {
         let bin = dir.join("bin");
         let path = env::join_paths(env::split_paths(&path).filter(|p| p != &bin))
-            .map_err(|_| "无效的 PATH")?;
+            .map_err(|_| "invalid PATH")?;
         cmd.env("PATH", path);
     }
     let original = dir.join("original-bash");
@@ -153,7 +155,7 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
                 Path::new("/bin/sh")
             },
         );
-    Err(format!("无法启动 ssh: {}", cmd.exec()))
+    Err(format!("cannot start ssh: {}", cmd.exec()))
 }
 
 // A downstream reader such as head may close the pipe before the CLI has finished.
@@ -169,55 +171,96 @@ fn output(msg: fmt::Arguments<'_>) -> Result<(), String> {
 fn cli(mut args: &[String]) -> Result<i32, String> {
     let mut file = String::new();
     let mut scope = None;
+    let (mut run, mut path_only, mut follow) = (false, false, false);
     while let Some((flag, rest)) = args.split_first() {
-        match flag.as_str() {
+        args = match flag.as_str() {
+            "run" if !run => {
+                run = true;
+                rest
+            }
             "-F" => {
-                let (path, tail) = rest.split_first().ok_or("请在 -F 后指定配置文件")?;
+                let (path, tail) = rest.split_first().ok_or("-F requires a file")?;
+                if !file.is_empty() {
+                    return Err("specify -F only once".into());
+                }
                 let p = std::path::absolute(path).map_err(|e| e.to_string())?;
                 if !p.is_file() {
-                    return Err(format!("找不到 SSH 配置 {path}"));
+                    return Err(format!("SSH config not found: {path}"));
                 }
                 file = p
                     .into_os_string()
                     .into_string()
-                    .map_err(|_| "SSH 配置路径需要 UTF-8")?;
-                args = tail;
+                    .map_err(|_| "SSH config path must be UTF-8")?;
+                tail
             }
             "--scope" => {
-                let (name, tail) = rest.split_first().ok_or("请在 --scope 后指定环境变量名")?;
+                let (name, tail) = rest
+                    .split_first()
+                    .ok_or("--scope requires an environment variable name")?;
                 if scope.replace(name.as_str()).is_some() {
-                    return Err("请只指定一次 --scope".into());
+                    return Err("specify --scope only once".into());
                 }
-                args = tail;
+                tail
+            }
+            "--path" if !path_only => {
+                path_only = true;
+                rest
+            }
+            "--follow" if !follow => {
+                follow = true;
+                rest
             }
             _ => break,
-        }
+        };
+    }
+
+    if run {
+        let usage = "usage: pxsh run HOST [PROGRAM [ARGS...]]";
+        let [host, program @ ..] = args else {
+            return Err(usage.into());
+        };
+        let target = Hosts::target(host)?;
+        let mode = match program {
+            [] if follow => return Err("--follow requires a program".into()),
+            [] if env::var_os("PXSH_SESSION_DIR").is_some() => {
+                return Err("already in pxsh, use pxsh switch HOST".into());
+            }
+            [] => Mode::Client(Local::Shell, path_only),
+            [p, ..] if p.is_empty() || p.starts_with('-') => return Err(usage.into()),
+            _ if follow => Mode::Follow(program, path_only),
+            _ => Mode::Client(Local::Program(program), path_only),
+        };
+        return session::run(file, target, mode, scope);
+    }
+    if path_only || follow {
+        return Err("--path and --follow require run".into());
     }
     let (cmd, rest) = args
         .split_first()
-        .map_or(("enter", &[][..]), |(c, r)| (c.as_str(), r));
-    if scope.is_some()
-        && matches!(
-            cmd,
-            "list" | "sessions" | "status" | "switch" | "exec" | "doctor"
-        )
-    {
-        return Err("--scope 仅用于启动会话".into());
+        .map_or(("", &[][..]), |(c, r)| (c.as_str(), r));
+    if scope.is_some() && matches!(cmd, "list" | "status" | "switch" | "exec" | "doctor") {
+        return Err("--scope requires a new session".into());
     }
     match cmd {
-        "--help" | "-h" | "help" => output(format_args!("{VERSION}  ·  {HELP}\n"))?,
-        "--version" => output(format_args!("{VERSION}\n"))?,
-        "doctor" => return Ok(i32::from(!sys::doctor()?)),
-        "list" => output(format_args!("{}", inventory(&Hosts::read(&file)?, false)))?,
-        "sessions" => return Err("请用 pxsh status 查看当前环境".into()),
+        "--help" | "-h" | "help" if rest.is_empty() => {
+            output(format_args!("{VERSION}  ·  {HELP}\n"))?
+        }
+        "--version" if rest.is_empty() => output(format_args!("{VERSION}\n"))?,
+        "doctor" if rest.is_empty() => return Ok(i32::from(!sys::doctor()?)),
+        "list" if rest.is_empty() => {
+            output(format_args!("{}", inventory(&Hosts::read(&file)?, false)))?
+        }
+        "enter" | "use" | "sessions" | "scopes" => {
+            return Err(format!("unknown command {cmd}, see pxsh --help"));
+        }
         "status" => {
             if !rest.is_empty() {
-                return Err("用法 pxsh status".into());
+                return Err("usage: pxsh status".into());
             }
             let selected = state::select()?;
             let state = State::load(&selected.dir)?;
             if !selected.current && !state.service {
-                return Err("后台服务已结束".into());
+                return Err("the background service has stopped".into());
             }
             if state.scope.is_empty() {
                 output(format_args!("{}\n", state.routes[0].current))?;
@@ -230,63 +273,30 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
             output(format_args!("{}\n", session::switch(rest)?))?;
         }
         "exec" => {
-            let [host, script] = rest else {
-                return Err("用法 pxsh exec HOST 'COMMAND'".into());
+            let (host, script, tty) = match rest {
+                [host, script] => (host, script, sys::interactive()),
+                [flag, host, script] if flag == "-t" || flag == "-T" => {
+                    (host, script, flag == "-t")
+                }
+                _ => return Err("usage: pxsh exec [-t|-T] HOST 'COMMAND'".into()),
             };
             if script.is_empty() {
-                return Err("远端命令不能为空".into());
+                return Err("remote command cannot be empty".into());
             }
             let t = Hosts::target(host)?;
             if t == LOCAL {
-                return Err("local 是本机保留目标，exec 仅接受 SSH 主机".into());
+                return Err("exec requires an SSH host, local is reserved".into());
             }
             return Err(format!(
-                "无法启动 ssh: {}",
-                ssh(&file, &t, Some((script, false))).exec()
+                "cannot start ssh: {}",
+                ssh(&file, &t, Some((script, tty))).exec()
             ));
         }
-        "use" | "run" => {
-            let (mut path_only, mut follow) = (false, false);
-            let mut rest = rest;
-            while let Some((flag, tail)) = rest.split_first() {
-                match flag.as_str() {
-                    "--path" if !path_only => path_only = true,
-                    "--follow" if cmd == "run" && !follow => follow = true,
-                    _ => break,
-                }
-                rest = tail;
-            }
-            if cmd == "use" {
-                if env::var_os("PXSH_SESSION_DIR").is_some() {
-                    return Err("已在 pxsh 会话中，请按 Ctrl+] 后输入 switch HOST".into());
-                }
-                let target = match rest {
-                    [] => default_host(false)?,
-                    [host] => Hosts::target(host)?,
-                    _ => return Err("用法 pxsh use [--path] [HOST]".into()),
-                };
-                return session::run(file, target, Mode::Client(Local::Shell, path_only), scope);
-            }
-            let usage = "用法 pxsh run [--path] [--follow] HOST -- PROGRAM [ARGS...]";
-            let [host, sep, program @ ..] = rest else {
-                return Err(usage.into());
-            };
-            if sep != "--" || program.first().is_none_or(|p| p.is_empty()) {
-                return Err(usage.into());
-            }
-            let target = Hosts::target(host)?;
-            let mode = if follow {
-                Mode::Follow(program, path_only)
-            } else {
-                Mode::Client(Local::Program(program), path_only)
-            };
-            return session::run(file, target, mode, scope);
-        }
         _ => {
-            let t = match if cmd == "enter" { rest } else { args } {
+            let t = match args {
                 [] => default_host(false)?,
                 [h] => Hosts::target(h)?,
-                _ => return Err("用法 pxsh enter [HOST]".into()),
+                _ => return Err("usage: pxsh [HOST]".into()),
             };
             return session::run(file, t, Mode::Enter, scope);
         }
@@ -296,7 +306,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
 
 fn utf8(args: Vec<OsString>) -> Result<Vec<String>, String> {
     args.into_iter()
-        .map(|s| s.into_string().map_err(|_| "参数需要 UTF-8"))
+        .map(|s| s.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<Result<_, _>>()
         .map_err(String::from)
 }

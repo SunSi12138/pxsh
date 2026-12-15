@@ -1,15 +1,37 @@
-name: Release
+name: Linux builds and releases
 
 on:
+  pull_request:
   push:
+    branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: release-${{ github.ref }}
 
 jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.85.1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test native build and staged install with Rust 1.85
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+          make test-native CARGO_FLAGS=--frozen
+          make install-native CARGO_FLAGS=--frozen PREFIX=/usr DESTDIR="$RUNNER_TEMP/pkg"
+          cd "$RUNNER_TEMP/pkg/usr"
+          bin/pxsh --version
+          cmp share/man/man1/pxsh.1 "$GITHUB_WORKSPACE/man/pxsh.1"
+          cmp share/licenses/pxsh/LICENSE "$GITHUB_WORKSPACE/LICENSE"
+
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -22,19 +44,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check tag and install cross-build tools
+      - name: Check version and install build tools
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          test "$GITHUB_REF_NAME" = "v$version"
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          sudo apt-get install -y --no-install-recommends qemu-user rpm rpm2cpio cpio mandoc
+
+      - name: Check code and manual
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          mandoc -Tlint man/pxsh.1
 
       - name: Test and package both Linux architectures
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist stage/pxsh
+          install -m644 LICENSE man/pxsh.1 stage/pxsh/
           for arch in x86_64 aarch64; do
             target="$arch-unknown-linux-musl"
             cargo test --locked --target "$target"
@@ -51,18 +83,55 @@ jobs:
             else
               actual=$(qemu-aarch64 "$bin" --version)
             fi
-            test "$actual" = "pxsh ${GITHUB_REF_NAME#v}"
+            test "$actual" = "pxsh $VERSION"
             install -m755 "$bin" stage/pxsh/pxsh
-            (cd stage/pxsh && sha256sum pxsh > SHA256SUMS)
+            (cd stage/pxsh && sha256sum pxsh pxsh.1 LICENSE > SHA256SUMS)
             tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
-              -C stage -czf "dist/pxsh-${GITHUB_REF_NAME#v}-linux-$arch.tar.gz" pxsh
+              -C stage -czf "dist/pxsh-$VERSION-linux-$arch.tar.gz" pxsh
+            bash packaging/packages.sh "$VERSION" "$arch" "$bin" dist
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
-      - name: Publish verified archives
+      - name: Prepare source, Arch recipe and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="pxsh-$VERSION.tar.gz"
+          git archive --prefix="pxsh-$VERSION/" HEAD | gzip -n > "dist/$src"
+          sum=$(sha256sum "dist/$src" | cut -d' ' -f1)
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$sum/g" packaging/PKGBUILD.in > dist/PKGBUILD
+          bash -n dist/PKGBUILD
+          (cd dist && sha256sum *.tar.gz *.deb *.rpm PKGBUILD > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type == 'tag'
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [native, linux]
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: packages
+          path: dist
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'dist/*'
+      - name: Publish verified packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS \
-            --verify-tag --title "pxsh $GITHUB_REF_NAME" \
-            --notes 'Static Linux binaries for x86-64 and ARM64. Verify with SHA256SUMS, extract the archive and run ./pxsh/pxsh doctor. The client uses system OpenSSH.'
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "pxsh $GITHUB_REF_NAME" --generate-notes \
+            --notes 'Linux x86-64 and ARM64. Choose a portable archive, a .deb or an .rpm. The source archive and PKGBUILD are for native builds. Check SHA256SUMS before installing. See the README for CLI changes and service configuration.'

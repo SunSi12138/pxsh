@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""离线黑盒测试。运行 python3 tests/integration.py [二进制路径]。"""
+"""Offline black-box tests. Run python3 tests/integration.py [binary]."""
 import errno
+import fcntl
 import os
 import pty
 import re
@@ -8,9 +9,11 @@ import select
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -18,11 +21,15 @@ from pathlib import Path
 BINARY = Path(sys.argv.pop(1) if len(sys.argv) > 1 and not sys.argv[1].startswith("-")
               else Path(__file__).resolve().parents[1] / "pxsh").resolve()
 
-# 只模拟 SSH 进程边界。远端使用独立环境、目录和系统 PATH，避免再次进入本机 shim。
+# Mock only the SSH boundary. A separate PATH keeps the server out of the client shim.
 SSH = r'''#!/usr/bin/python3
 import os, sys
 from pathlib import Path
-host, *cmd = sys.argv[sys.argv.index("--") + 1:]
+sep = sys.argv.index("--")
+if "TEST_SSH_FLAGS" in os.environ:
+    with open(os.environ["TEST_SSH_FLAGS"], "a") as log:
+        print(*(a for a in sys.argv[1:sep] if a in ("-tt", "-t", "-T")), file=log)
+host, *cmd = sys.argv[sep + 1:]
 if host == "pxsh-default":
     host = "dev"
 if host == "offline":
@@ -39,7 +46,7 @@ if cmd:
 os.execve(home.parent/"server/bash", ["bash", "--noprofile", "--norc", "-i"], env)
 '''
 
-# 模拟一个常驻本地的 Agent。每轮都通过 PATH 新建 bash，输出自己的 PID 和实际执行环境。
+# A long-lived local agent resolves bash on each probe and reports its PID and target.
 AGENT = r'''#!/usr/bin/python3
 import os, subprocess, sys
 if "TEST_HOST" in os.environ:
@@ -64,11 +71,14 @@ else:
 
 
 class Terminal:
-    """给 pxsh 一个有控制终端的独立会话，所有等待均有超时。"""
-    def __init__(self, cwd, env, *args, argv0=None):
+    """Run pxsh with a controlling terminal and bounded waits."""
+    def __init__(self, cwd, env, *args, argv0=None, redirect=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
+            if redirect is not None:
+                with open(os.devnull, "r+b") as null:
+                    os.dup2(null.fileno(), redirect)
             os.execve(BINARY, [argv0 or str(BINARY), *args], env)
         self.data = b""
 
@@ -94,17 +104,19 @@ class Terminal:
             if not block:
                 break
             self.data += block
-        raise AssertionError(f"未匹配 {pattern!r}，收到 {self.data[-1200:]!r}")
+        raise AssertionError(f"expected {pattern!r}, got {self.data[-1200:]!r}")
 
     def control(self, cmd, result=None):
-        self.send("\x1d")
-        self.expect("pxsh> ")
-        self.send(cmd + "\r")
+        self.send("pxsh " + cmd + "\r")
         if result:
             self.expect(result)
 
+    def start_local(self, cmd):
+        self.control("local " + cmd, "Start locally.*y/N")
+        self.send("y\r")
+
     def check_shell(self, host):
-        # 回显包含 %s 和变量名，只有真正执行结果才能满足正则。
+        # The echoed input contains %s and cannot match the expected output.
         self.send("printf 'SHELL=%s!\\n' \"$TEST_HOST\"\r")
         self.expect(f"SHELL={host}!")
 
@@ -117,16 +129,16 @@ class Terminal:
         self.control("exit")
         self.wait_exit()
 
-    def wait_exit(self):
+    def wait_exit(self, code=0):
         for _ in range(100):
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
                 self.pid = None
-                if status:
-                    raise AssertionError(f"pxsh 退出异常，wait status={status}")
+                if os.waitstatus_to_exitcode(status) != code:
+                    raise AssertionError(f"expected pxsh exit {code}, wait status={status}")
                 return
             time.sleep(0.03)
-        raise AssertionError("pxsh 未能退出会话")
+        raise AssertionError("pxsh failed to exit")
 
     def close(self):
         os.close(self.fd)
@@ -142,7 +154,7 @@ class PxshTests(unittest.TestCase):
         root = Path(tmp.name).resolve()
         for sub in ("bin", "home/.ssh", "rt", "dev", "gpu", "local"):
             (root / sub).mkdir(mode=0o700, parents=True)
-        # 本地模拟的远端使用单独的 Bash 路径，与客户端私有挂载隔离。
+        # Keep the mock server's Bash separate from the client's private mount.
         (root / "server").mkdir()
         shutil.copyfile("/bin/bash", root / "server/bash")
         (root / "server/bash").chmod(0o700)
@@ -164,22 +176,22 @@ class PxshTests(unittest.TestCase):
         self.assertEqual(result.returncode, code, result)
         return result
 
-    def enter(self, host):
-        term = Terminal(self.cwd, self.env, "enter", host)
+    def open_host(self, host):
+        term = Terminal(self.cwd, self.env, host)
         self.addCleanup(term.close)
         term.expect(f"<{host}-ready>")
         term.check_shell(host)
         return term
 
     def test_default_host_precedence(self):
-        self.env["RENV_DEFAULT"] = "gpu"
-        for host in ("gpu", "dev"):
-            term = Terminal(self.cwd, self.env, "enter")
-            self.addCleanup(term.close)
-            term.expect(f"<{host}-ready>")
-            term.check_shell(host)
-            term.finish()
-            self.env["PXSH_DEFAULT"] = "dev"
+        self.env["PXSH_DEFAULT"] = "gpu"
+        for args, host in (((), "gpu"), (("dev",), "dev")):
+            with self.subTest(args=args):
+                term = Terminal(self.cwd, self.env, *args)
+                self.addCleanup(term.close)
+                term.expect(f"<{host}-ready>")
+                term.check_shell(host)
+                term.finish()
 
     def test_login_entry_points(self):
         for argv0, args in (("-pxsh", ()), (None, ("-l",)), (None, ("--login",)), (None, ())):
@@ -195,7 +207,7 @@ class PxshTests(unittest.TestCase):
 
     def test_no_default_starts_local_without_prompt(self):
         for argv0, args in (("-pxsh", ()), (None, ("--login",)), (None, ()),
-                            (None, ("enter",)), (None, ("use", "--path"))):
+                            (None, ("local",)), (None, ("run", "--path", "local"))):
             with self.subTest(argv0=argv0, args=args):
                 term = Terminal(self.cwd, self.env, *args, argv0=argv0)
                 self.addCleanup(term.close)
@@ -208,14 +220,35 @@ class PxshTests(unittest.TestCase):
         self.addCleanup(term.close)
         term.expect(r"\[pxsh\] local\b")
         for selection, host in (("1", "dev"), ("0", "local"), ("gpu", "gpu"), ("local", "local")):
-            term.control("switch", "选择目标.*> ")
+            term.control("switch", "Select target.*> ")
             term.send(selection + "\r")
             term.expect(rf"\[pxsh\] {host}\b")
             term.check_shell("" if host == "local" else host)
         term.finish()
 
-    def test_noninteractive_use_still_requires_target(self):
-        self.cli("use", "--path", stdin=b"touch unexpected\n", code=125)
+    def test_help(self):
+        help_text = self.cli("--help").stdout.decode()
+        for fragment in ("pxsh [HOST]", "pxsh run HOST [PROGRAM [ARGS...]]",
+                         "--scope", "--path", "--follow"):
+            self.assertIn(fragment, help_text)
+        self.assertRegex(help_text, r"pxsh exec \[-t\s*\|\s*-T\] HOST 'COMMAND'")
+        self.assertNotRegex(help_text, r"pxsh (?:\[?enter|use|scopes)\b|HOST -- PROGRAM|[\u4e00-\u9fff]")
+
+    def test_removed_and_incomplete_commands_never_start_ssh(self):
+        self.env["PXSH_DEFAULT"] = "dev"
+        called = self.root / "bin/ssh.called"
+        (self.root / "bin/ssh").write_text('#!/bin/sh\ntouch "$0.called"\nexit 1\n')
+        for args in [("enter",), ("use",), ("enter", "dev"), ("use", "--path", "dev"),
+                     ("run",), ("run", "--path"), ("run", "--path", "--follow", "dev"),
+                     ("--follow", "run", "--path", "dev"), ("--path", "dev"),
+                     ("run", "--path", "dev", "--", "touch", "unexpected")]:
+            with self.subTest(args=args):
+                term = Terminal(self.cwd, self.env, *args)
+                self.addCleanup(term.close)
+                term.wait_exit(code=125)
+                self.assertFalse(called.exists())
+        self.cli("run", "--path", stdin=b"touch unexpected\n", code=125)
+        self.assertFalse(called.exists())
         self.assertFalse((self.cwd / "unexpected").exists())
 
     def test_login_default_alias(self):
@@ -243,7 +276,7 @@ class PxshTests(unittest.TestCase):
             result = self.cli("-c", script, "cli", "a b'$HOME", stdin=b"in\x00put", code=42)
             self.assertEqual(result.stdout, b"cli|a b'$HOME|in\x00put")
             self.assertEqual(result.stderr, b"")
-        # 名为 bash 的转发入口缺失会话时始终拒绝执行。
+        # A shim invoked as bash must fail if its session is missing.
         shim = self.root / "bin/bash"
         shim.symlink_to(BINARY)
         result = subprocess.run([shim, "-c", "touch unexpected"], cwd=self.cwd, env=self.env,
@@ -255,13 +288,13 @@ class PxshTests(unittest.TestCase):
         env = dict(self.env, PXSH_DEFAULT="offline")
         term = Terminal(self.cwd, env, argv0="-pxsh")
         self.addCleanup(term.close)
-        term.expect("retry.*退出> ")
+        term.expect("retry.*exit> ")
         term.send("touch unexpected\r")
-        term.expect("retry.*退出> ")
+        term.expect("retry.*exit> ")
         self.assertFalse((self.cwd / "unexpected").exists())
         term.send("retry\r")
         term.expect("offline: connection failed")
-        term.expect("retry.*退出> ")
+        term.expect("retry.*exit> ")
         term.send("local\r")
         term.expect(r"\[pxsh\] local\b")
         term.check_shell("")
@@ -274,9 +307,9 @@ class PxshTests(unittest.TestCase):
         env = dict(self.env, PXSH_DEFAULT="dev")
         term = Terminal(self.cwd, env, "--login")
         self.addCleanup(term.close)
-        term.expect("retry.*退出> ")
+        term.expect("retry.*exit> ")
         term.send("local\r")
-        term.expect("独立本地 Bash")
+        term.expect("standalone local Bash")
         term.check_shell("")
         term.send("exit 0\r")
         term.wait_exit()
@@ -292,13 +325,13 @@ class PxshTests(unittest.TestCase):
 
     def test_reserved_local_never_redirects_existing_ssh_alias(self):
         self.cli("exec", "local", "touch unexpected", code=125)
-        result = self.cli("run", "--path", "local", "--", "bash", "-c", "pwd")
+        result = self.cli("run", "--path", "local", "bash", "-c", "pwd")
         self.assertEqual(result.stdout.strip(), bytes(self.cwd))
         (self.root / "home/.ssh/config").write_text("Host dev\nHost local\n")
-        self.cli("run", "--path", "local", "--", "touch", "unexpected", code=125)
+        self.cli("run", "--path", "local", "touch", "unexpected", code=125)
         self.assertFalse((self.cwd / "unexpected").exists())
-        term = self.enter("dev")
-        term.control("switch local", "SSH 配置中已有 Host local")
+        term = self.open_host("dev")
+        term.control("switch local", "SSH config already defines Host local")
         term.check_shell("dev")
         term.finish()
 
@@ -315,7 +348,7 @@ class PxshTests(unittest.TestCase):
         self.assertFalse((self.cwd / "unexpected").exists())
 
     def test_ssh_passthrough(self):
-        # 只记录 OpenSSH 实际收到的参数，不用本地 Bash 解释 Windows 命令。
+        # Capture the SSH arguments without interpreting Windows commands in Bash.
         ssh = self.root / "bin/ssh"
         ssh.write_text(r"""#!/usr/bin/python3
 import os, sys
@@ -331,50 +364,108 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
 
         (self.root / "home/.ssh/config").write_text(
             "Host dev\n    RemoteCommand zsh\n    # pxsh-shell bash\n    # pxsh-cwd /srv/app\n")
-        term = Terminal(self.cwd, self.env, "enter", "dev")
+        term = Terminal(self.cwd, self.env, "dev")
         self.addCleanup(term.close)
         term.wait_exit()
         argv = args.read_bytes().split(b"\0")
         self.assertEqual(argv, [b"--", b"dev"])
 
+    def test_exec_tty_selection(self):
+        flags = self.root / "ssh.flags"
+        self.env["TEST_SSH_FLAGS"] = str(flags)
+        for options, fd, expected in [((), None, "-tt"), (("-T",), None, "-T"),
+                                      ((), 0, "-T"), ((), 1, "-T"), ((), 2, "-T")]:
+            with self.subTest(options=options, redirect=fd):
+                flags.write_text("")
+                term = Terminal(self.cwd, self.env, "exec", *options, "dev", "true", redirect=fd)
+                self.addCleanup(term.close)
+                term.wait_exit()
+                self.assertEqual(flags.read_text().splitlines(), [expected])
+        flags.write_text("")
+        self.cli("exec", "dev", "true")
+        self.cli("exec", "-t", "dev", "true")
+        self.assertEqual(flags.read_text().splitlines(), ["-T", "-tt"])
+
+    def test_forwarded_bash_tty_selection(self):
+        flags = self.root / "ssh.flags"
+        self.env["TEST_SSH_FLAGS"] = str(flags)
+        for option, fd in [("-c", None), ("-lc", None), ("-c", 0), ("-c", 1), ("-c", 2)]:
+            with self.subTest(option=option, redirect=fd):
+                flags.write_text("")
+                term = Terminal(self.cwd, self.env, "run", "--path", "dev", "bash",
+                                option, "true", redirect=fd)
+                self.addCleanup(term.close)
+                term.wait_exit()
+                # The connection probe never requests a terminal.
+                self.assertEqual(flags.read_text().splitlines(), ["-T", "-tt" if fd is None else "-T"])
+        flags.write_text("")
+        self.cli("run", "--path", "dev", "bash", "-c", "true")
+        self.assertEqual(flags.read_text().splitlines(), ["-T", "-T"])
+
+    def test_forwarded_bash_window_resize(self):
+        script = """import os, signal
+def resized(*args):
+    print("SIZE=%dx%d!" % os.get_terminal_size(0), flush=True)
+signal.signal(signal.SIGWINCH, resized)
+print("RESIZE-READY!", flush=True)
+input()
+"""
+        term = Terminal(self.cwd, self.env, "run", "--path", "dev", "bash", "-c",
+                        "exec python3 -c " + shlex.quote(script))
+        self.addCleanup(term.close)
+        term.expect("RESIZE-READY!")
+        for rows, cols in ((33, 97), (48, 120)):
+            fcntl.ioctl(term.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            term.expect(f"SIZE={cols}x{rows}!")
+        term.send("\r")
+        term.wait_exit()
+
     def test_run_and_exec_have_distinct_entry_points(self):
-        # exec 在远端启动程序，run 保留本地程序，只转发它的 Bash 调用。
+        # exec runs remotely. run starts the program locally and forwards Bash calls.
         remote = self.cli("exec", "dev", "pwd")
-        local = self.cli("run", "--path", "dev", "--", "/bin/pwd")
+        local = self.cli("run", "--path", "dev", "/bin/pwd")
         self.assertEqual(remote.stdout.strip(), bytes(self.root / "dev"))
         self.assertEqual(local.stdout.strip(), bytes(self.cwd))
-        self.cli("run", "dev", "--", code=125)
-        self.cli("exec", "local", "--", "true", code=125)
+        self.cli("exec", "dev", "--", "true", code=125)
+
+    def test_run_preserves_program_options(self):
+        config = str(self.root / "home/.ssh/config")
+        flags = ("--path", "-F", config, "--scope", "TASK_ID")
+        args = ("--scope", "OTHER", "--", "--follow", "--path", "-F", "absent", "", "two words")
+        for prefix in (("run", *flags), (*flags, "run")):
+            with self.subTest(prefix=prefix):
+                result = self.cli(*prefix, "dev", "/usr/bin/printf", r"%s\0", *args)
+                self.assertEqual(result.stdout, b"".join(a.encode() + b"\0" for a in args))
 
     def test_run_path(self):
         arg = """a b'"; $(echo wrong) $HOME"""
-        result = self.cli("run", "--path", "dev", "--", "pxsh-probe", arg)
+        result = self.cli("run", "--path", "dev", "pxsh-probe", arg)
         self.assertIn(b"ARG=" + arg.encode(), result.stdout)
         self.assertRegex(result.stdout, rb"PROBE=\d+@dev!")
 
     def test_run_pipes(self):
         payload = b"stdin\x00$HOME"
         script = '''printf '%s:' "$TEST_HOST"; cat; printf 'diagnostic' >&2; exit 41'''
-        result = self.cli("run", "--path", "gpu", "--", "bash", "-c", script,
+        result = self.cli("run", "--path", "gpu", "bash", "-c", script,
                           stdin=payload, code=41)
         self.assertEqual(result.stdout, b"gpu:" + payload)
         self.assertIn(b"diagnostic", result.stderr)
 
     def test_run_failed_probe(self):
-        self.cli("run", "--path", "offline", "--", "touch", "unexpected", code=125)
+        self.cli("run", "--path", "offline", "touch", "unexpected", code=125)
         self.assertFalse((self.cwd / "unexpected").exists())
         self.assertEqual(list((self.root / "rt/pxsh").glob("*")), [])
 
-    def use(self, *flags):
-        term = Terminal(self.cwd, self.env, "use", *flags, "dev")
+    def run_shell(self, *flags):
+        term = Terminal(self.cwd, self.env, "run", *flags, "dev")
         self.addCleanup(term.close)
         term.expect(r"\[pxsh\] dev\b")
         term.send("echo LOCAL=$PWD/$PXSH_SESSION!\r")
         term.expect("LOCAL=" + re.escape(str(self.cwd)) + "/!")
         return term
 
-    def test_use_local_shell_and_live_agent(self):
-        term = self.use("--path")
+    def test_run_local_shell_and_live_agent(self):
+        term = self.run_shell("--path")
         for shell in ("bash", '"$SHELL"'):
             term.send(shell + " -c 'echo TARGET=\"$TEST_HOST\"!'\r")
             term.expect("TARGET=dev!")
@@ -394,20 +485,20 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.wait_exit()
         self.assertEqual(list(self.runtime.iterdir()), [])
 
-    def test_use_absolute_bash(self):
+    def test_run_shell_absolute_bash(self):
         self.strict_or_skip()
-        term = self.use()
+        term = self.run_shell()
         term.send("/bin/bash -c 'echo ABS=\"$TEST_HOST\"!'\r")
         term.expect("ABS=dev!")
         term.send("exit\r")
         term.wait_exit()
 
     def test_scope_bindings_and_default(self):
-        term = self.use("--path")
-        term.control("scope TASK_ID", r"Scope\s+TASK_ID")
+        term = self.run_shell("--path", "--scope", "TASK_ID")
+        term.control("scope", r"Scope\s+TASK_ID")
         for task in (None, ""):
             term.check_target("dev", task)
-        # 同一个值并发首次使用时只分配一个编号。
+        # Concurrent first use of the same value allocates only one number.
         term.send("for i in 1 2 3 4; do TASK_ID=alpha bash -c 'echo TARGET=$TEST_HOST!' & done; wait\r")
         for _ in range(4):
             term.expect("TARGET=dev!")
@@ -424,10 +515,10 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
             term.check_target("local", task)
         term.control("switch @1 -", r"@1\s+alpha\s+dev")
         term.check_target("dev", "alpha")
-        term.control("switch @0 gpu")
+        term.control("switch @0 gpu", r"\[pxsh\] gpu\b")
         term.check_target("gpu")
         term.check_target("local", "gamma")
-        term.control("scope off")
+        term.control("scope off", r"Scope\s+off")
         term.check_target("gpu", "alpha")
         term.control("switch dev", r"\[pxsh\] dev\b")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
@@ -435,14 +526,14 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.finish()
 
     def test_scope_picker_and_terminal_isolation(self):
-        a = self.use("--path")
-        b = self.use("--path")
+        a = self.run_shell("--path")
+        b = self.run_shell("--path")
         for term in (a, b):
             term.control("scope TASK_ID", r"Scope\s+TASK_ID")
             term.check_target("dev", "alpha")
-        a.control("switch", "选择会话.*> ")
+        a.control("switch", "Select scope.*> ")
         a.send("1\r")
-        a.expect("选择目标.*> ")
+        a.expect("Select target.*> ")
         a.send("2\r")
         a.expect(r"@1\s+alpha\s+gpu")
         self.cli("switch", "local", code=125)
@@ -460,7 +551,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
 
     def test_scope_absolute_bash(self):
         self.strict_or_skip()
-        term = self.use()
+        term = self.run_shell()
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         term.check_target("dev", "alpha", "/bin/bash")
         term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
@@ -468,10 +559,21 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.check_target("dev", "beta", "/bin/bash")
         term.finish()
 
+    def test_interactive_switch_by_scope_value(self):
+        term = self.run_shell("--path", "--scope", "TASK_ID")
+        term.control("switch local", r"\[pxsh\] local\b")
+        term.control("switch --id foo dev", r"@1\s+foo\s+dev")
+        term.check_target("dev", "foo")
+        term.check_target("local", "bar")
+        term.control("switch --id foo gpu", r"@1\s+foo\s+gpu")
+        term.check_target("gpu", "foo")
+        term.check_target("local")
+        term.finish()
+
     def test_scope_at_service_start(self):
         cfg = self.root / "home/.ssh/config"
         term = Terminal(self.cwd, self.env, "--scope", "TASK_ID", "-F", str(cfg),
-                        "run", "--path", "dev", "--", "pxsh-probe")
+                        "run", "--path", "dev", "pxsh-probe")
         self.addCleanup(term.close)
         pid = term.expect(r"READY=(\d+)!").group(1).decode()
 
@@ -481,8 +583,8 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
 
         task("alpha", "dev")
         task("beta", "dev")
-        term.control("scopes", r"@2\s+beta\s+dev")
-        term.control("switch @1", "选择目标.*> ")
+        term.control("scope", r"@2\s+beta\s+dev")
+        term.control("switch @1", "Select target.*> ")
         term.send("gpu\r")
         term.expect(r"@1\s+alpha\s+gpu")
         task("alpha", "gpu")
@@ -498,14 +600,14 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         before = set(self.runtime.glob("*"))
         flags = ["--follow"] if follow else []
         proc = subprocess.Popen(
-            [BINARY, "--scope", "TASK_ID", "run", *flags, "--path", host, "--", *program],
+            [BINARY, "--scope", "TASK_ID", "run", *flags, "--path", host, *program],
             cwd=self.cwd, env=self.env, start_new_session=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(proc.communicate, timeout=6)
         self.addCleanup(proc.kill)
 
         def reply():
-            self.assertTrue(select.select([proc.stdout], [], [], 6)[0], "Agent 响应超时")
+            self.assertTrue(select.select([proc.stdout], [], [], 6)[0], "Agent timed out")
             return os.read(proc.stdout.fileno(), 1024)
 
         ready = reply()
@@ -513,13 +615,13 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.assertIsNotNone(match, ready)
         pid = match.group(1).decode()
         if follow:
-            # 等启动器退出并由 pxsh 接管子进程，避免误测启动器仍在运行的情况。
+            # Wait until the launcher has exited and pxsh has adopted the child.
             for _ in range(300):
                 if f"PPid:\t{proc.pid}\n" in Path(f"/proc/{pid}/status").read_text():
                     break
                 time.sleep(.01)
             else:
-                self.fail("pxsh 未接管后台进程")
+                self.fail("pxsh did not adopt the background process")
 
         def task(name, host):
             proc.stdin.write(f"task {name}\n".encode())
@@ -563,7 +665,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.stop_service(proc, directory)
 
     def test_auto_service_and_current_terminal(self):
-        term = self.use("--path")
+        term = self.run_shell("--path")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         self.cli("status", code=125)
         self.cli("switch", "@0", "gpu", code=125)
@@ -575,7 +677,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.cli("switch", "@0", "gpu")
         task("other", "gpu")
 
-        # 同名标识、同一编号，当前终端仍优先于唯一的后台服务。
+        # The current terminal wins even if the service has the same scope name and number.
         binary = shlex.quote(str(BINARY))
         term.send(f"TASK_ID=alpha {binary} switch gpu; echo RESULT=$?!\r")
         term.expect("RESULT=0!")
@@ -609,7 +711,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
     def test_stale_session_never_selects_another_service(self):
         proc, directory, task = self.start_service("dev", "pxsh-probe")
         task("alpha", "dev")
-        term = self.use("--path")
+        term = self.run_shell("--path")
         expired, = set(self.runtime.iterdir()) - {directory}
         term.finish()
         self.env["PXSH_SESSION_DIR"] = str(expired)
@@ -620,7 +722,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
 
     def test_auto_service_uses_scope_value_without_registering_on_status(self):
         proc, directory, task = self.start_service("local", "pxsh-probe")
-        # 崩溃留下的状态文件没有活动锁，不应作为第二个服务。
+        # State left by a crash lacks a live lock and must not count as another service.
         stale = self.runtime / "stale"
         stale.mkdir(mode=0o700)
         (stale / "live").touch()
@@ -650,16 +752,16 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
             with self.subTest(flags=flags):
                 if not flags:
                     self.strict_or_skip()
-                run = ("run", "--follow", *flags, "local", "--")
+                run = ("--follow", "run", *flags, "local")
                 self.cli(*run, "/bin/true", code=125)
                 self.cli(*run, "/bin/sh", "-c", "exit 42", code=42)
                 self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
 
     def test_scope_invalid_arguments(self):
-        for args in [("--scope",), ("--scope", "9ID", "use", "--path", "dev"),
+        for args in [("--scope",), ("--scope", "9ID", "run", "--path", "dev"),
                      ("--scope", "KEY", "exec", "dev", "echo unexpected")]:
             self.cli(*args, code=125)
-        term = self.use("--path")
+        term = self.run_shell("--path")
         term.control("scope TASK_ID", r"Scope\s+TASK_ID")
         term.send("TASK_ID='bad value' bash -c 'echo TARGET=$TEST_HOST!' || echo RESULT=$?!\r")
         term.expect("RESULT=125!")
@@ -668,9 +770,9 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.finish()
 
     def test_independent_terminals(self):
-        a = self.enter("dev")
-        b = self.enter("gpu")
-        # 未按热键时，控制命令示例必须原样交给远端。
+        a = self.open_host("dev")
+        b = self.open_host("gpu")
+        # Ordinary shell input passes through.
         a.send("printf 'LITERAL=%s!\\n' 'switch gpu'\r")
         a.expect("LITERAL=switch gpu!")
         a.check_shell("dev")
@@ -683,19 +785,115 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         b.check_shell("gpu")
         b.finish()
 
+    def test_removed_local_separator_leaves_shell_unchanged(self):
+        term = self.open_host("dev")
+        for cmd in ("local -- touch unexpected", "local --path -- touch unexpected"):
+            with self.subTest(cmd=cmd):
+                term.control(cmd, "pxsh:.*usage")
+                term.check_shell("dev")
+                self.assertFalse((self.cwd / "unexpected").exists())
+        term.finish()
+
+    def test_fragmented_switch_from_local_and_back(self):
+        term = self.local_pane()
+        term.check_shell("")
+        for fragment in ("p", "xs", "h sw", "itch gpu"):
+            term.send(fragment)
+            time.sleep(.03)
+        term.send("\r")
+        term.expect(r"\[pxsh\] gpu\b")
+        term.check_shell("gpu")
+        term.control("switch local", r"\[pxsh\] local\b")
+        term.check_shell("")
+        term.finish()
+
+    def test_shell_and_control_lines_in_one_write(self):
+        term = self.open_host("dev")
+        term.send("echo okay\rpxsh status\r")
+        # Local status and remote shell output can arrive in either order.
+        term.expect(r"(?s)(?=.*\nokay\r?\n)(?=.*\[pxsh\] dev\b)")
+        term.finish()
+
+    def test_controls_without_remote_pxsh(self):
+        term = self.open_host("dev")
+        term.send("PATH=/missing; command -v pxsh || printf 'NO-%s!\\n' PXSH\r")
+        term.expect("NO-PXSH!")
+        term.control("status", r"\[pxsh\] dev\b")
+        term.control("list", r"\blocal\b")
+        term.expect(r"\bdev\s+gpu\s+offline\b")
+        term.control("help", r"\bswitch\b")
+        term.check_shell("dev")
+        term.finish()
+
+    def test_only_standalone_control_lines_are_intercepted(self):
+        term = self.open_host("dev")
+        term.send("function pxsh { printf 'REMOTE=<%s>\\n' \"$*\"; }\r")
+        term.send(" pxsh status\r")
+        term.expect("REMOTE=<status>")
+        term.send("pxsh run dev app\r")
+        term.expect("REMOTE=<run dev app>")
+        term.send("echo pxsh status\r")
+        term.expect(r"\r?\npxsh status\r?\n")
+        term.send("printf 'ARG=<%s>\\n' 'pxsh switch gpu'\r")
+        term.expect("ARG=<pxsh switch gpu>")
+        term.control("status", r"\[pxsh\] dev\b")
+        term.check_shell("dev")
+        term.finish()
+
+    def test_local_launch_requires_confirmation(self):
+        term = self.open_host("dev")
+        for answer in ("", "n"):
+            term.control("local --path touch unexpected", "Start locally.*y/N")
+            term.send(answer + "\r")
+            term.expect("<dev-ready>")
+            term.check_shell("dev")
+            self.assertFalse((self.cwd / "unexpected").exists())
+        term.finish()
+
+    def test_launch_requires_a_fresh_confirmation(self):
+        term = self.open_host("dev")
+        term.send("pxsh local --path touch unexpected\ry\r")
+        term.expect("Start locally.*y/N")
+        term.send("n\r")
+        term.check_shell("dev")
+        term.control("local --path touch unexpected " + "x" * 4096, "command too long")
+        term.check_shell("dev")
+        self.assertFalse((self.cwd / "unexpected").exists())
+        term.finish()
+
+    def test_bracketed_paste_is_literal(self):
+        term = self.open_host("dev")
+        term.send("printf 'PASTE-%s!\\n' ready; read -r a; read -r b; read -r c; "
+                  "printf 'PASTE=<%s>\\n' \"$b\"\r")
+        term.expect("PASTE-ready!")
+        term.send("\x1b[200~\rpxsh switch gpu\r\x1b[201~\r")
+        term.expect("PASTE=<pxsh switch gpu>")
+        term.control("status", r"\[pxsh\] dev\b")
+        term.finish()
+
+    def test_alternate_screen_is_literal(self):
+        term = self.open_host("dev")
+        term.send("printf '\\033[?1049h'; read -r line; "
+                  "printf 'FULL=<%s>\\033[?1049l\\n' \"$line\"\r")
+        term.expect(r"\x1b\[\?1049h")
+        term.send("pxsh switch gpu\r")
+        term.expect(r"FULL=<pxsh switch gpu>\x1b\[\?1049l")
+        term.control("status", r"\[pxsh\] dev\b")
+        term.finish()
+
     def strict_or_skip(self):
         check = subprocess.run([BINARY, "doctor"], cwd=self.cwd, env=self.env,
                                capture_output=True, timeout=5)
         if check.returncode:
-            self.skipTest("系统不支持当前用户建立命名空间 " + check.stderr.decode())
-    
+            self.skipTest("Namespaces unavailable for the current user: " + check.stderr.decode())
+
     def test_absolute_path(self):
         self.strict_or_skip()
         original = os.stat("/bin/bash")
         for bash in ("/bin/bash", "/usr/bin/bash", "bash"):
             if bash.startswith("/") and not Path(bash).exists():
                 continue
-            r = self.cli("run", "dev", "--", bash, "-c",
+            r = self.cli("run", "dev", bash, "-c",
                          'echo "$TEST_HOST|$1"; cat; exit 39', "a", "O'Neil $HOME",
                          stdin=b"stream", code=39)
             self.assertEqual(r.stdout, b"dev|O'Neil $HOME\nstream")
@@ -707,8 +905,8 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.strict_or_skip()
         agent = self.root / "bin/pxsh-probe"
         agent.write_text(AGENT.replace('["bash",', '["/bin/bash",'))
-        term = self.enter("dev")
-        term.control("local pxsh-probe")
+        term = self.open_host("dev")
+        term.start_local("pxsh-probe")
         pid = term.expect(r"READY=(\d+)!").group(1).decode()
         term.send("probe\n")
         term.expect(f"PROBE={pid}@dev!")
@@ -729,10 +927,10 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         self.cli("switch", "gpu", code=125)
 
     def test_picker_and_shell_state(self):
-        term = self.enter("dev")
+        term = self.open_host("dev")
         term.send("export FOO=pxsh_test_1\r")
         term.expect("<dev-ready>")
-        term.control("switch", "选择目标.*> ")
+        term.control("switch", "Select target.*> ")
         term.send("2\r")
         term.expect(r"\[pxsh\] gpu\b")
         term.check_shell("gpu")
@@ -742,7 +940,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.finish()
 
     def test_switch_local_preserves_both_shells(self):
-        term = self.enter("dev")
+        term = self.open_host("dev")
         term.send("export SAVED=remote\r")
         term.expect("<dev-ready>")
         term.control("switch local", r"\[pxsh\] local\b")
@@ -759,7 +957,7 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         config.write_text("Host dev\n   # pxsh-shell zsh\n   # pxsh-cwd /missing/path\n")
         result = self.cli("-F", str(config), "exec", "dev", "pwd")
         self.assertEqual(result.stdout.strip(), bytes(self.root / "dev"))
-        result = self.cli("-F", str(config), "run", "--path", "dev", "--", "bash", "-c", "pwd")
+        result = self.cli("-F", str(config), "run", "--path", "dev", "bash", "-c", "pwd")
         self.assertEqual(result.stdout.strip(), bytes(self.root / "dev"))
         self.cli("exec", "dev", "", code=125)
         self.cli("exec", "-o", "test", code=125)
@@ -772,11 +970,11 @@ printf 'launcher=%s\\n' "$PWD"
 exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
 """)
         app.chmod(0o700)
-        result=self.cli("run", "gpu", "--", "wrapped-app")
+        result = self.cli("run", "gpu", "wrapped-app")
         self.assertEqual(result.stdout, f"launcher={self.cwd}\nremote=gpu".encode())
 
     def local_pane(self):
-        term = Terminal(self.cwd, self.env, "enter", "local")
+        term = Terminal(self.cwd, self.env, "local")
         self.addCleanup(term.close)
         term.expect(r"\[pxsh\] local\b")
         return term
@@ -795,14 +993,14 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
     def test_current_switch_idle_and_final_output(self):
         term = self.local_pane()
         term.send(f"{shlex.quote(str(BINARY))} switch gpu\r")
-        # 不按键也应收到切换提示，远端退出前未换行的最后一段输出必须可见。
+        # A switch needs no keystroke and the final unterminated output must be visible.
         term.expect(r"\[pxsh\] gpu\b")
         term.send("printf 'FINAL=%s!' \"$TEST_HOST\"; exit\r")
         term.expect("FINAL=gpu!")
         term.wait_exit()
 
     def test_background_output(self):
-        term=self.enter("dev")
+        term = self.open_host("dev")
         term.send("(sleep .25; yes x | head -n 100000; echo DONE > marker) &\r")
         term.expect("<dev-ready>")
         term.control("switch gpu", r"\[pxsh\] gpu\b")
@@ -815,8 +1013,8 @@ exec /usr/bin/bash -c 'printf "remote=%s" "$TEST_HOST"'
         term.finish()
 
     def test_live_agent_switch(self):
-        term = self.enter("dev")
-        term.control("local --path pxsh-probe")
+        term = self.open_host("dev")
+        term.start_local("--path pxsh-probe")
         pid = term.expect(r"READY=(\d+)!").group(1).decode()
 
         def probe(host):

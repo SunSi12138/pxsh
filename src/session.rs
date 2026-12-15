@@ -1,5 +1,6 @@
 use crate::{
     hosts::Hosts,
+    input::Input,
     platform::{self, Local},
     ssh,
     state::{self, Route, Runtime, State},
@@ -29,11 +30,12 @@ fn launch(
     path_only: bool,
     tty: Option<&Terminal>,
 ) -> Result<Child, String> {
-    probe(file, host).map_err(|e| format!("目标不可用 {host} ({e})"))?;
+    probe(file, host).map_err(|e| format!("unavailable target {host} ({e})"))?;
     if path_only {
         let _ = sys::send(
             2,
-            "pxsh: PATH 模式只转发通过 PATH 或 SHELL 调用的 Bash。\n".as_bytes(),
+            "pxsh: --path only forwards Bash via PATH or SHELL. Absolute paths run locally.\n"
+                .as_bytes(),
         );
     }
     // Only --follow explicitly omits the terminal. Become a subreaper after
@@ -56,7 +58,7 @@ pub fn switch(args: &[String]) -> Result<String, String> {
         [host] => (Target::Current, host),
         [id, host] if id.starts_with('@') => (Target::Number(scope_id(id)?), host),
         [flag, value, host] if flag == "--id" => (Target::Value(value), host),
-        _ => return Err("用法 pxsh switch [@编号 | --id 标识] HOST".into()),
+        _ => return Err("usage: pxsh switch [@N | --id VALUE] HOST".into()),
     };
     let session = state::select()?;
     let (id, route) = change_target(&session.dir, session.current, target, host, &[])?;
@@ -78,22 +80,28 @@ fn change_target(
     let mut state = State::load(dir)?;
     let before = state.routes.len();
     if !current && !state.service {
-        return Err("后台服务已结束".into());
+        return Err("the background service has stopped".into());
     }
     let id = match target {
         Target::Current => match state.value()? {
             Some(value) => state.register(&value)?,
             None if current => 0,
-            None => return Err("请用 @编号 或 --id 标识 指定对话，@0 为默认目标".into()),
+            None => {
+                return Err(
+                    "specify @N or --id VALUE to select a conversation, @0 is the default".into(),
+                )
+            }
         },
         Target::Number(id) => id,
-        Target::Value(_) if state.scope.is_empty() => return Err("当前会话未启用 scope".into()),
+        Target::Value(_) if state.scope.is_empty() => {
+            return Err("scope is disabled for this session".into())
+        }
         Target::Value(value) => state.register(value)?,
     };
-    let route = state.routes.get_mut(id).ok_or("无效的会话编号")?;
+    let route = state.routes.get_mut(id).ok_or("invalid scope number")?;
     let next = if destination == "-" {
         if route.previous.is_empty() {
-            return Err("没有上一个目标".into());
+            return Err("no previous target".into());
         }
         std::mem::take(&mut route.previous)
     } else {
@@ -104,7 +112,7 @@ fn change_target(
         // 已经打开的交互终端可以直接恢复，不要求重新通过非交互认证。
         if id != 0 || !retained.iter().any(|p| p.host.as_ref() == Some(&next)) {
             probe(&state.file, &next)
-                .map_err(|e| format!("switch failed: {}，仍使用 {} ({e})", next, route.current))?;
+                .map_err(|e| format!("switch failed: {}, keeping {} ({e})", next, route.current))?;
         }
         route.previous = std::mem::replace(&mut route.current, next);
         state.save(dir)?;
@@ -117,20 +125,22 @@ fn change_target(
 enum Picker {
     Scope,
     Host(usize, Hosts),
+    Launch(Vec<String>, bool),
 }
 
 fn scope_id(s: &str) -> Result<usize, String> {
     let s = s.strip_prefix('@').unwrap_or(s);
     if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("无效的会话编号".into());
+        return Err("invalid scope number".into());
     }
-    s.parse().map_err(|_| "无效的会话编号".into())
+    s.parse().map_err(|_| "invalid scope number".into())
 }
 
 struct Pane {
     child: Child,
     // A missing host denotes the local client, never a destination.
     host: Option<String>,
+    input: Input,
     pending: VecDeque<u8>,
     last: Vec<u8>,
     truncated: bool,
@@ -140,6 +150,7 @@ impl Pane {
         Self {
             child,
             host,
+            input: Input::default(),
             pending: VecDeque::new(),
             last: Vec::new(),
             truncated: false,
@@ -162,6 +173,7 @@ impl Pane {
             return Ok(false);
         }
         let data = &buf[..n];
+        self.input.output(data);
         if visible {
             sys::send(1, data)?;
         } else {
@@ -228,13 +240,13 @@ impl Session {
     }
     fn status(&self) -> String {
         let kind = if self.has_client() {
-            "本地程序"
+            "local program"
         } else if self.current == LOCAL {
-            "本地终端"
+            "local terminal"
         } else {
             "SSH"
         };
-        let role = if self.scoped { "  · 默认 @0" } else { "" };
+        let role = if self.scoped { "  · default @0" } else { "" };
         format!("[pxsh] {}  · {kind}{role}", self.current)
     }
     fn show_route(&self, id: usize, route: &Route) {
@@ -255,7 +267,7 @@ impl Session {
             if p.truncated {
                 sys::send(
                     2,
-                    "[pxsh] 后台输出已截断，仅显示最后 128 KiB\r\n".as_bytes(),
+                    "[pxsh] background output truncated to the last 128 KiB\r\n".as_bytes(),
                 )?;
             }
             let (a, b) = p.pending.as_slices();
@@ -287,10 +299,10 @@ impl Session {
     }
     fn start_local(&mut self, local: Local<'_>, path_only: bool) -> Result<(), String> {
         if self.has_client() {
-            return Err("当前已有本地程序，先退出该程序".into());
+            return Err("exit the active local program first".into());
         }
         if matches!(local, Local::Program([])) {
-            return Err("用法 local [--path] PROGRAM [args...]".into());
+            return Err("usage: pxsh local [--path] PROGRAM [ARGS...]".into());
         }
         let child = launch(
             &self.runtime,
@@ -346,9 +358,10 @@ impl Session {
     }
     fn prompt(&self) -> Result<(), String> {
         let text = match self.picker {
-            Some(Picker::Scope) => "选择会话 (序号或 @编号)> ",
-            Some(Picker::Host(..)) => "选择目标 (序号或名称)> ",
-            None => "pxsh> ",
+            Some(Picker::Scope) => "Select scope (number or @N)> ",
+            Some(Picker::Host(..)) => "Select target (number or name)> ",
+            Some(Picker::Launch(..)) => "Start locally? [y/N] ",
+            None => "pxsh ",
         };
         sys::send(2, text.as_bytes())
     }
@@ -359,7 +372,7 @@ impl Session {
     }
     fn pick_host(&mut self, id: usize) -> Result<(), String> {
         if id > 0 && id >= State::load(&self.runtime.dir)?.routes.len() {
-            return Err("无效的会话编号".into());
+            return Err("invalid scope number".into());
         }
         let hosts = Hosts::read(&self.file)?;
         self.say(&crate::inventory(&hosts, true));
@@ -383,31 +396,37 @@ impl Session {
     }
     fn control(&mut self) -> Result<(), String> {
         let picker = self.picker.take();
-        let s = std::str::from_utf8(&self.line).map_err(|_| "控制命令需要 UTF-8")?;
+        let s = std::str::from_utf8(&self.line).map_err(|_| "control commands must be UTF-8")?;
+        if self.line.len() > 4096 {
+            return Err("command too long".into());
+        }
         let args = split(s)?;
         let Some((cmd, rest)) = args.split_first() else {
             return self.redraw();
         };
         if let Some(picker) = picker {
             if !rest.is_empty() {
-                return Err("只接受一个选项".into());
+                return Err("choose one item".into());
             }
             return match picker {
+                Picker::Launch(argv, path) if s.eq_ignore_ascii_case("y") => {
+                    self.start_local(Local::Program(&argv), path)
+                }
+                Picker::Launch(..) => self.redraw(),
                 Picker::Scope => self.pick_host(scope_id(cmd)?),
                 Picker::Host(id, hosts) => self.change(id, &crate::select(&hosts, cmd)?),
             };
         }
         match cmd.as_str() {
-            "back" => {}
-            "quit" | "exit" => {
+            "exit" if rest.is_empty() => {
                 self.exit = Some(0);
                 return Ok(());
             }
-            "status" | "scopes" | "scope" => {
+            "status" | "scope" => {
                 let state = match rest {
                     [] => State::load(&self.runtime.dir)?,
                     [name] if cmd == "scope" => State::set_scope(&self.runtime.dir, name)?,
-                    _ => return Err("用法 scope [NAME|off] · status".into()),
+                    _ => return Err("usage: pxsh scope [NAME|off] or pxsh status".into()),
                 };
                 self.scoped = !state.scope.is_empty();
                 if cmd == "status" {
@@ -417,8 +436,8 @@ impl Session {
                     self.say(&state.describe());
                 }
             }
-            "list" => self.say(&crate::inventory(&Hosts::read(&self.file)?, false)),
-            "switch" | "enter" => match rest {
+            "list" if rest.is_empty() => self.say(&crate::inventory(&Hosts::read(&self.file)?, false)),
+            "switch" => match rest {
                 [] => {
                     let state = State::load(&self.runtime.dir)?;
                     if state.routes.len() > 1 {
@@ -430,30 +449,29 @@ impl Session {
                 [id] if id.starts_with('@') => return self.pick_host(scope_id(id)?),
                 [host] => return self.change(0, host),
                 [id, host] if id.starts_with('@') => return self.change(scope_id(id)?, host),
-                _ => return Err("用法 switch [@编号] [HOST|-]".into()),
-            },
-            "local" | "run" => {
-                let path = rest.first().is_some_and(|s| s == "--path");
-                let mut argv = &rest[usize::from(path)..];
-                if argv.first().is_some_and(|s| s == "--") {
-                    argv = &argv[1..];
+                [flag, value, host] if flag == "--id" => {
+                    let (id, route) = change_target(&self.runtime.dir, true, Target::Value(value), host, &[])?;
+                    self.show_route(id, &route);
                 }
-                return self.start_local(Local::Program(argv), path);
+                _ => return Err("usage: pxsh switch [@N | --id VALUE] [HOST|-]".into()),
+            },
+            "local" => {
+                let path = rest.first().is_some_and(|s| s == "--path");
+                let argv = &rest[usize::from(path)..];
+                if argv.first().is_none_or(|p| p.is_empty() || p.starts_with('-')) {
+                    return Err("usage: pxsh local [--path] PROGRAM [ARGS...]".into());
+                }
+                if self.has_client() {
+                    return Err("exit the active local program first".into());
+                }
+                return self.pick(Picker::Launch(argv.to_vec(), path));
             }
-            "send" if rest == ["ctrl-]"] => self.forward(&[29])?,
-            _ => self
-                .say("switch [@编号] [HOST|-] · scope [NAME|off] · status · scopes · list · local PROGRAM · back · exit · send ctrl-]"),
+            "help" if rest.is_empty() => self.say(
+                "pxsh switch [@N | --id VALUE] [HOST|-] · pxsh scope [NAME|off]\npxsh status · pxsh list · pxsh local [--path] PROGRAM · pxsh exit",
+            ),
+            _ => return Err("unknown command or arguments, type pxsh help".into()),
         }
         self.redraw()
-    }
-    fn forward(&self, bytes: &[u8]) -> Result<(), String> {
-        if let Some(i) = self.active() {
-            let fd = self.panes[i].child.fd();
-            if fd >= 0 {
-                sys::send(fd, bytes)?;
-            }
-        }
-        Ok(())
     }
     fn keyboard(&mut self) -> Result<(), String> {
         let mut buf = [0; 4096];
@@ -464,19 +482,25 @@ impl Session {
         let mut chunk = &buf[..n];
         while !chunk.is_empty() && self.exit.is_none() {
             if !self.editing {
-                let end = chunk.iter().position(|&c| c == 29).unwrap_or(chunk.len());
-                self.forward(&chunk[..end])?;
-                if end == chunk.len() {
+                let Some(i) = self.active() else { break };
+                let pane = &mut self.panes[i];
+                let fd = pane.child.fd();
+                if fd < 0 {
                     break;
                 }
-                chunk = &chunk[end + 1..];
+                // One read may include the end of an ordinary command followed
+                // by a fresh management line. Never depend on PTY packet sizes.
+                let n = chunk
+                    .iter()
+                    .position(|b| matches!(b, b'\r' | b'\n'))
+                    .map_or(chunk.len(), |i| i + 1);
+                let Some((used, verb)) = pane.input.route(fd, &chunk[..n])? else {
+                    chunk = &chunk[n..];
+                    continue;
+                };
                 self.editing = true;
-                self.say(&format!(
-                    "\n{}\n[ switch · list · status · scope · local PROGRAM · exit · 回车返回 ]",
-                    self.status()
-                ));
-                self.prompt()?;
-                continue;
+                self.line = verb;
+                chunk = &chunk[used..];
             }
             let b = chunk[0];
             chunk = &chunk[1..];
@@ -492,14 +516,20 @@ impl Session {
                         self.redraw()?;
                     }
                     self.line.clear();
+                    // Do not accept the tail of a command as launch confirmation.
+                    if matches!(self.picker, Some(Picker::Launch(..))) {
+                        break;
+                    }
                 }
-                3 | 27 | 29 => {
+                3 | 27 => {
                     self.line.clear();
                     self.editing = false;
                     self.picker = None;
                     self.say("");
                     self.redraw()?;
                 }
+                // Keep one overflow byte so Enter rejects the entire line.
+                _ if self.line.len() > 4096 => {}
                 8 | 127 | 21 => {
                     if b == 21 {
                         self.line.clear();
@@ -514,7 +544,7 @@ impl Session {
                     self.prompt()?;
                     sys::send(2, &self.line)?;
                 }
-                32.. if self.line.len() < 4096 => {
+                32.. => {
                     self.line.push(b);
                     sys::send(2, &[b])?;
                 }
@@ -639,7 +669,7 @@ pub fn run(
     };
     let tty = Terminal::new()?;
     if !tty.enabled() && client.is_none() {
-        return Err("enter 需要真实终端，非交互执行请用 pxsh exec".into());
+        return Err("a terminal is required, use pxsh exec for one command".into());
     }
     state.service = !tty.enabled() && !state.scope.is_empty();
     state.save(&runtime.dir)?;
@@ -670,7 +700,7 @@ pub fn run(
         session.ensure_shell(&current)?;
     }
     if session.tty.enabled() {
-        session.say(&format!("{}  ·  Ctrl+] 打开控制栏", session.status()));
+        session.say(&format!("{}  ·  pxsh help", session.status()));
         session.sync(true)?;
     }
     session.events(&mut signals, changes)
@@ -685,7 +715,7 @@ fn split(line: &str) -> Result<Vec<String>, String> {
     let mut chars = line.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '\\' if quoted != Some('\'') => word.push(chars.next().ok_or("转义不完整")?),
+            '\\' if quoted != Some('\'') => word.push(chars.next().ok_or("incomplete escape")?),
             _ if quoted == Some(ch) => quoted = None,
             _ if quoted.is_some() => word.push(ch),
             '\'' | '"' => quoted = Some(ch),
@@ -701,7 +731,7 @@ fn split(line: &str) -> Result<Vec<String>, String> {
         have = true;
     }
     if quoted.is_some() {
-        return Err("引号未闭合".into());
+        return Err("unclosed quote".into());
     }
     if have {
         out.push(word);

@@ -107,7 +107,7 @@ impl Signals {
             // The first field of signalfd_siginfo is the native u32 ssi_signo.
             Ok(n) if n == buf.len() => Ok(Some(i32::from_ne_bytes(buf[..4].try_into().unwrap()))),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            _ => Err("读取信号失败".into()),
+            _ => Err("cannot read signal".into()),
         }
     }
 }
@@ -134,6 +134,10 @@ pub fn watch(dir: &Path) -> Option<File> {
     }
 }
 
+pub fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+}
+
 pub struct Terminal {
     saved: Option<c::termios>,
     size: c::winsize,
@@ -146,8 +150,7 @@ impl Terminal {
                 saved: None,
                 size: zeroed(),
             };
-            if io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
-            {
+            if interactive() {
                 let mut old = zeroed();
                 if c::tcgetattr(0, &mut old) < 0 {
                     return Err(os_error());
@@ -199,7 +202,10 @@ pub fn subreaper() -> Result<(), String> {
     // SAFETY: PR_SET_CHILD_SUBREAPER only reads the integer flag.
     let zero: c::c_ulong = 0;
     if unsafe { c::prctl(c::PR_SET_CHILD_SUBREAPER, 1 as c::c_ulong, zero, zero, zero) } < 0 {
-        return Err(format!("无法跟随后台进程: {}", os_error()));
+        return Err(format!(
+            "cannot follow background processes: {}",
+            os_error()
+        ));
     }
     Ok(())
 }
@@ -329,7 +335,8 @@ impl Child {
                     Some(c::ECHILD) if adopted => return Ok(last),
                     Some(c::ECHILD) => {
                         return Err(
-                            "--follow 未发现存活的后台子进程，请检查是否复用了已有服务".into()
+                            "--follow found no live descendants, check for an existing service"
+                                .into(),
                         )
                     }
                     _ => return Err(e.to_string()),
@@ -375,7 +382,7 @@ impl Child {
                 unsafe {
                     c::raise(sig);
                 }
-                return Err("SSH 探测已中止".into());
+                return Err("SSH probe cancelled".into());
             }
             if sig < 0 {
                 match io::Error::last_os_error().kind() {
@@ -412,8 +419,8 @@ pub fn probe(mut cmd: Command) -> Result<(), String> {
     let mut child = Child::spawn(None, || Ok(cmd))?;
     match child.wait_until(Duration::from_secs(14), true)? {
         Some(0) => Ok(()),
-        Some(n) => Err(format!("SSH 探测退出码 {n}")),
-        None => Err("SSH 探测超时".into()),
+        Some(n) => Err(format!("SSH probe exited with status {n}")),
+        None => Err("SSH probe timed out".into()),
     }
 }
 
@@ -426,7 +433,7 @@ pub fn doctor() -> Result<bool, String> {
     if pid == 0 {
         let result = crate::platform::private_bash(None);
         if let Err(e) = &result {
-            let _ = send(2, format!("严格模式不可用: {e}\n").as_bytes());
+            let _ = send(2, format!("strict mode unavailable: {e}\n").as_bytes());
         }
         // SAFETY: no parent state is dropped in the child.
         unsafe { c::_exit(i32::from(result.is_err())) }
@@ -434,7 +441,7 @@ pub fn doctor() -> Result<bool, String> {
     let mut child = Child { pid, pty: None };
     let mut ok = child.wait(0)? == Some(0);
     if ok {
-        crate::output(format_args!("[OK] 私有挂载与 Bash 路径\n"))?;
+        crate::output(format_args!("[OK] private mounts and Bash paths\n"))?;
     }
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty initializes two fresh descriptors on success.
@@ -452,7 +459,7 @@ pub fn doctor() -> Result<bool, String> {
         crate::output(format_args!("[OK] PTY\n"))?;
     } else {
         ok = false;
-        let _ = send(2, "[!] PTY 不可用\n".as_bytes());
+        let _ = send(2, "[!] PTY unavailable\n".as_bytes());
     }
     if let Some(path) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|p| p.join("ssh"))
@@ -461,7 +468,7 @@ pub fn doctor() -> Result<bool, String> {
         crate::output(format_args!("[OK] {}\n", path.display()))?;
     } else {
         ok = false;
-        let _ = send(2, "[!] PATH 中找不到 ssh\n".as_bytes());
+        let _ = send(2, "[!] ssh not found in PATH\n".as_bytes());
     }
     Ok(ok)
 }
