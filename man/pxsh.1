@@ -212,7 +212,16 @@ and mount namespaces.
 If setup fails, forwarding stops.
 Direct file access and other executables remain local.
 .PP
-Forwarding requires remote Bash and a shell that accepts POSIX quoting.
+For a forwarded \fBbash \-c\fR or \fBbash \-lc\fR command, pxsh sends
+the command string to the remote account's default shell, as with
+\fBexec\fR.
+Bash startup flags are not passed to that shell.
+To use a particular interpreter, name it in the command string.
+A bare Bash invocation or \fBbash \-s\fR requests the remote default
+shell with no command.
+Extra positional arguments after the command or \fB\-s\fR require a
+POSIX-compatible remote shell with \fBSHELL\fR set.
+.PP
 Each call starts independently, without copying local scripts,
 working directories or shell state.
 Explicit commands, connection checks and forwarded calls require

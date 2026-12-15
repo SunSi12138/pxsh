@@ -43,7 +43,9 @@ Options before the command or between run and HOST:
   --path        Forward via PATH and SHELL only (run, absolute paths stay local)
   --follow      Wait for background descendants (run with a program, no prompt)
 
-exec and forwarded Bash request a remote PTY when all three streams are terminals.
+The remote account's default shell interprets forwarded commands and exec.
+Name another shell in the command if needed.
+Both request a remote PTY when all three streams are terminals.
 Use exec -t to force a PTY or exec -T to disable it.
 
 In an interactive session, type pxsh switch, pxsh status or pxsh help at line start.
@@ -65,7 +67,11 @@ fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Result<Command,
             "-o",
             "RemoteCommand=none",
         ]);
-        ssh.args([if tty { "-tt" } else { "-T" }, "--", host, command]);
+        ssh.args([if tty { "-tt" } else { "-T" }, "--", host]);
+        // A managed shell request keeps the same PTY and batch settings.
+        if !command.is_empty() {
+            ssh.arg(command);
+        }
     } else {
         // Let OpenSSH handle RemoteCommand and RequestTTY for direct terminals.
         ssh.args(["--", host]);
@@ -163,7 +169,8 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
         .map(PathBuf::from)
         .ok_or("no active session, refusing to run locally")?;
     let (file, target) = State::destination(&dir)?;
-    let command = remote::command(&args);
+    let call = remote::parse(&args);
+    let command = call.map(|call| call.script);
     if let Ok(Some(script)) = command {
         if let Some(control) = management(script) {
             return cli(&control, file);
@@ -176,12 +183,7 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
             bash.args(args).exec()
         ));
     }
-    command?;
-    let mut args = utf8(args)?;
-    if login {
-        args.insert(0, "-l".into());
-    }
-    let line = remote::bash(&args);
+    let line = call?.line()?;
     let mut cmd = ssh(&file, &target, Some((&line, sys::interactive())))?;
     Err(format!("cannot start ssh: {}", cmd.exec()))
 }
