@@ -58,7 +58,8 @@ Host linux-a
 
 - **单条命令**可用 `exec`，传入 SSH 主机和一个完整的命令字符串，由远端 Shell 解释。例如配置好相应别名后，可用 `pxsh exec mac-c 'pwd'` 或 `pxsh exec win-b 'whoami'`。
 - **远端伪终端（PTY）** 在标准输入、输出、错误输出都连着终端时，由 `exec` 和转发的 Bash 自动申请，窗口尺寸变化由 OpenSSH 同步。可以试试 `pxsh exec linux-a 'top'`。重定向任一数据流时默认关闭。用 `pxsh exec -t linux-a 'top'` 强制申请，或用 `pxsh exec -T linux-a 'hostname'` 禁用，以保留二进制数据和独立的错误输出。
-- **转发 Bash** 需要远端装有 Bash，且登录 Shell 能解析 POSIX 引号。Windows 默认的 `cmd.exe` 不满足这个条件。每次调用都单独执行，需要共享工作目录时把步骤放在一起，例如 `bash -c 'cd /srv/app && git status'`。pxsh 不会上传本地脚本。
+- **命令转发**。本地工具调用 `bash -lc 'hostname'` 或 `bash -c 'hostname'` 时，pxsh 和 `pxsh exec` 一样，只把 `hostname` 交给远端账户的默认 Shell。远端无需安装 Bash，也不会收到 `-l` 等本地启动选项。每次调用都独立执行，pxsh 不会上传本地脚本。
+- **指定 Shell**。命令应符合远端默认 Shell 的语法。在 POSIX 主机上需要 Bash 时，可让 Agent 直接执行 `bash -lc 'echo "$BASH_VERSION"'`。如果是在 `pxsh run` 打开的本地终端里输入，则用 `bash -c "bash -lc 'hostname'"`，外层触发转发，内层指定远端 Bash。单独调用 `bash` 或 `bash -s` 会启动远端默认 Shell。若在命令字符串或 `-s` 后附加位置参数，远端 Shell 需兼容 POSIX 并设置 `$SHELL`。
 - **严格模式**是 `run` 的默认行为。除设置 `PATH` 和 `SHELL` 外，还在私有挂载命名空间内覆盖 `/bin/bash` 和 `/usr/bin/bash`。需要可用的 Linux 用户和挂载命名空间、可访问的 `/proc` 和可写的运行目录。可用 `pxsh run linux-a /bin/bash -c hostname` 验证。
 - **仅靠路径转发**适用于无法创建命名空间的系统。严格模式此时会停止。显式选择 `pxsh run --path linux-a codex` 只转发通过 `PATH` 或 `SHELL` 调用的 Bash，**绝对路径仍在本机执行**。直接进入 SSH 终端和 `exec` 都不需要私有挂载。
 

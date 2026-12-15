@@ -41,10 +41,13 @@ if host not in ("dev", "gpu") or len(cmd) > 1:
     sys.exit(64)
 home = Path(__file__).resolve().parents[1] / host
 os.chdir(home)
-env = dict(PATH=str(home.parent / "server") + ":/usr/bin:/bin", HOME=str(home), SHELL="/bin/bash", TEST_HOST=host,
+shell = Path(os.environ.get("TEST_SHELL", home.parent / "server/bash"))
+env = dict(PATH=str(home.parent / "server") + ":/usr/bin:/bin", HOME=str(home), SHELL=str(shell), TEST_HOST=host,
            TERM="dumb", PS1=f"<{host}-ready> ", HISTFILE="/dev/null")
 if cmd:
-    os.execve(home.parent/"server/bash", ["bash", "-c", cmd[0]], env)
+    os.execve(shell, [shell.name, "-c", cmd[0]], env)
+if "-T" in sys.argv[1:sep]:
+    os.execve(shell, [shell.name], env)
 os.execve(home.parent/"server/bash", ["bash", "--noprofile", "--norc", "-i"], env)
 '''
 
@@ -371,6 +374,44 @@ Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.
         term.wait_exit()
         argv = args.read_bytes().split(b"\0")
         self.assertEqual(argv, [b"--", b"dev"])
+
+    def test_forwarded_command_is_exact_ssh_payload(self):
+        # Even syntax unknown to the client must reach the remote shell unmodified.
+        ssh = self.root / "bin/ssh"
+        ssh.write_text(r"""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+Path(__file__).with_suffix(".args").write_bytes(b"\0".join(map(os.fsencode, sys.argv[1:])))
+""")
+        def payload(*args):
+            self.cli("run", "--path", "dev", "bash", *args)
+            argv = ssh.with_suffix(".args").read_bytes().split(b"\0")
+            self.assertIn(b"RemoteCommand=none", argv)
+            self.assertIn(b"BatchMode=yes", argv)
+            self.assertIn(b"-T", argv)
+            return argv[argv.index(b"--") + 1:]
+
+        for script in ("hostname", r"""Get-Item 'D:\My Project' | Select-Object Name""",
+                       "echo %USERNAME%", "  echo '$HOME'\nexit 2\n", "bash -lc 'hostname'"):
+            for flags in (("-lc",), ("-c",), ("-l", "-c", "--")):
+                self.assertEqual(payload(*flags, script), [b"dev", script.encode()])
+        for flags in ((), ("-s",), ("-li",)):
+            self.assertEqual(payload(*flags), [b"dev"])
+
+    def test_forwarded_default_shell(self):
+        # Make an implicit remote bash fail, even if the test machine has one.
+        bash = self.root / "server/bash"
+        bash.write_text("#!/bin/sh\nexit 99\n")
+        self.env["TEST_SHELL"] = "/bin/sh"
+        prefix = ("run", "--path", "dev", "bash")
+        result = self.cli(*prefix, "-lc", 'printf "%s" "$TEST_HOST"; exit 28', code=28)
+        self.assertEqual(result.stdout, b"dev")
+        result = self.cli(*prefix, "-c", 'printf "%s|%s" "$0" "$1"', "tool", "x' $HOME")
+        self.assertEqual(result.stdout, b"tool|x' $HOME")
+        self.cli(*prefix, "-c", "", stdin=b"exit 19\n")
+        for flags in ((), ("-s",)):
+            self.cli(*prefix, *flags, stdin=b"exit 19\n", code=19)
+        self.cli(*prefix, "-lc", "bash -c 'exit 1'", code=99)
 
     def test_exec_tty_selection(self):
         flags = self.root / "ssh.flags"
