@@ -3,15 +3,18 @@
 pxsh \- switch SSH terminals and forward Bash calls from local programs
 .SH SYNOPSIS
 .B pxsh
-[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR] [\fIHOST\fR]
+[\fB\-F\fR \fIFILE\fR]
+[\fB\-\-scope\fR \fINAME\fR [\fB\-\-adapter\fR \fIFILE\fR]] [\fIHOST\fR]
 .br
 .B pxsh
-[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR]
+[\fB\-F\fR \fIFILE\fR]
+[\fB\-\-scope\fR \fINAME\fR [\fB\-\-adapter\fR \fIFILE\fR]]
 .B run
 [\fB\-\-path\fR] \fIHOST\fR
 .br
 .B pxsh
-[\fB\-F\fR \fIFILE\fR] [\fB\-\-scope\fR \fINAME\fR]
+[\fB\-F\fR \fIFILE\fR]
+[\fB\-\-scope\fR \fINAME\fR [\fB\-\-adapter\fR \fIFILE\fR]]
 .B run
 [\fB\-\-path\fR] [\fB\-\-follow\fR] \fIHOST PROGRAM\fR [\fIARG\fR ...]
 .br
@@ -24,6 +27,9 @@ pxsh \- switch SSH terminals and forward Bash calls from local programs
 .B pxsh
 [\fB\-F\fR \fIFILE\fR]
 .B list
+.br
+.B pxsh forget
+\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR
 .br
 .B pxsh switch
 [\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR] \fIHOST\fR
@@ -81,6 +87,13 @@ even before its first Bash call.
 Use \fB@0\fR for the default and \fB\-\fR as the host to return
 to the previous target.
 .TP
+\fBforget\fR \fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR
+Remove a scope's current and previous targets by number or exact ID.
+The default \fB@0\fR cannot be removed.
+Missing entries are ignored.
+Running commands and other scope numbers are unchanged.
+A returning ID receives a new number and the current default.
+.TP
 .B doctor
 Check local SSH, pseudo-terminal and private mount support offline.
 Run \fBssh \-G\fR for 127.0.0.1 in strict mode with hostname canonicalization
@@ -112,6 +125,23 @@ Independent SSH commands need their own \fB\-F\fR option.
 Group Bash calls by the value of environment variable \fINAME\fR.
 Place this option before the host or the \fBrun\fR command.
 .TP
+.BI "\-\-adapter " FILE
+With \fB\-\-scope\fR, start a trusted local executable without arguments.
+Its standard input is \fI/dev/null\fR and standard error is for logs.
+Write one UTF-8 JSON object per line to standard output and flush it.
+For example, send the following when an ID is retired.
+.PP
+.nf
+{"event":"forget","id":"abc123"}
+.fi
+.PP
+This removes the exact ID from the owning session.
+Unknown events, invalid lines, lines longer than 8192 bytes and
+repeated removals are ignored.
+Adapter exit does not end the session.
+The adapter is stopped on exit and does not count toward
+\fB\-\-follow\fR.
+.TP
 .B \-\-path
 For \fBrun\fR, use only \fBPATH\fR and \fBSHELL\fR to forward Bash.
 Absolute paths still invoke local programs.
@@ -140,13 +170,14 @@ Print the version.
 .SH COMMANDS FROM AGENTS
 When a local program invokes a managed \fBbash \-c\fR or \fBbash \-lc\fR,
 pxsh handles a standalone \fBpxsh switch\fR with a target,
-\fBpxsh status\fR, \fBpxsh list\fR, \fBpxsh help\fR,
+\fBpxsh forget\fR, \fBpxsh status\fR, \fBpxsh list\fR, \fBpxsh help\fR,
 \fBpxsh \-\-help\fR, \fBpxsh \-h\fR or \fBpxsh \-\-version\fR
 on the client even when the target is remote.
 The usual \fB\-\fR, \fB@\fR\fIN\fR and \fB\-\-id\fR forms of
 \fBswitch\fR are supported.
 The first Bash invocation registers the caller's scope value as usual,
 even for \fBpxsh status\fR.
+A standalone \fBpxsh forget\fR does not register its caller.
 .PP
 To return to the client, send \fBpxsh switch local\fR in one call
 and run the next command in a separate call.
@@ -166,6 +197,9 @@ Switching interactive terminals preserves the previous terminal.
 .TP
 \fBpxsh switch \-\-id\fR \fIVALUE HOST\fR
 Assign a target to a specific scope value.
+.TP
+\fBpxsh forget\fR \fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR
+Remove a scope by number or full ID.
 .TP
 \fBpxsh local\fR [\fB\-\-path\fR] \fIPROGRAM\fR [\fIARG\fR ...]
 From a direct or login terminal, start a local program with Bash
@@ -198,9 +232,12 @@ its own target thereafter.
 Assignments expire with the session.
 Use nonsecret UTF\-8 identifiers of up to 256 bytes without whitespace
 or control characters.
-Up to 1024 values are stored and shown by \fBstatus\fR.
+Up to 1024 active values are stored and shown by \fBstatus\fR.
+Forgetting a value frees capacity immediately.
+Numbers are not reused until the table is reset.
 .PP
-The \fBstatus\fR and \fBswitch\fR commands use the inherited session.
+The \fBstatus\fR, \fBforget\fR and \fBswitch\fR commands use the
+inherited session.
 Outside a session they require exactly one scoped background service
 in the user's runtime directory.
 Without a scope value there, switch explicitly with \fB@0\fR,

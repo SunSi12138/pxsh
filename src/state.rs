@@ -120,11 +120,17 @@ fn lock(path: &Path, wait: bool) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn update_lock(dir: &Path) -> Result<File, String> {
+fn lock_update(dir: &Path, wait: bool) -> io::Result<File> {
     if !private_dir(dir) {
-        return Err("session directory is missing or has invalid permissions".into());
+        return Err(io::Error::other(
+            "session directory is missing or has invalid permissions",
+        ));
     }
-    lock(&dir.join("update"), true).map_err(|e| format!("cannot lock session: {e}"))
+    lock(&dir.join("update"), wait)
+}
+
+pub fn update_lock(dir: &Path) -> Result<File, String> {
+    lock_update(dir, true).map_err(|e| format!("cannot lock session: {e}"))
 }
 
 pub struct Runtime {
@@ -167,7 +173,13 @@ impl Drop for Runtime {
     }
 }
 
+pub enum ScopeKey<'a> {
+    Number(usize),
+    Value(&'a str),
+}
+
 pub struct Route {
+    pub number: usize,
     pub value: String,
     pub current: String,
     pub previous: String,
@@ -177,7 +189,8 @@ pub struct State {
     pub file: String,
     pub scope: String,
     pub service: bool,
-    // @0 is always the terminal default. Other indices are assigned on first use.
+    // Sorted by stable number. A vector index is private to one snapshot.
+    next_number: usize,
     pub routes: Vec<Route>,
 }
 
@@ -186,6 +199,8 @@ const MAX_SCOPES: usize = 1024;
 // Earlier formats used "local" as an SSH alias. Never reinterpret it as this host.
 const FORMAT: &str = "pxsh/2\n";
 const SCOPED: &str = "pxsh/3\n";
+// Persist gaps only after a deletion. Older readers must never renumber a session.
+const NUMBERED: &str = "pxsh/4\n";
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -197,7 +212,7 @@ fn valid_name(name: &str) -> bool {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
 }
 
-fn valid_value(value: &str) -> bool {
+pub fn valid_value(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && !value.chars().any(|c| {
@@ -213,7 +228,9 @@ impl State {
             file,
             scope: String::new(),
             service: false,
+            next_number: 1,
             routes: vec![Route {
+                number: 0,
                 value: "default".into(),
                 current,
                 previous: String::new(),
@@ -230,6 +247,7 @@ impl State {
         if name != self.scope {
             self.scope = name.into();
             self.routes.truncate(1);
+            self.next_number = 1;
         }
         Ok(())
     }
@@ -247,6 +265,7 @@ impl State {
         Ok(self
             .value()?
             .and_then(|value| self.find(&value))
+            .map(|index| self.routes[index].number)
             .unwrap_or(0))
     }
 
@@ -256,7 +275,8 @@ impl State {
             return "Scope  off".into();
         }
         let mut text = format!("Scope  {}", self.scope);
-        for (id, route) in self.routes.iter().enumerate() {
+        for route in &self.routes {
+            let id = route.number;
             let _ = write!(text, "\n@{id}  {}  {}", route.value, route.current);
             if current == Some(id) {
                 text.push_str("  [current]");
@@ -272,8 +292,60 @@ impl State {
             .map(|i| i + 1)
     }
 
-    // Only call under update_lock. A named service route can be assigned
-    // before the client sends its first Bash command.
+    pub fn index(&self, number: usize) -> Result<usize, String> {
+        self.routes
+            .binary_search_by_key(&number, |r| r.number)
+            .map_err(|_| "invalid scope number".into())
+    }
+
+    pub fn forget(dir: &Path, current: bool, key: ScopeKey<'_>) -> Result<Option<usize>, String> {
+        let _guard = update_lock(dir)?;
+        let mut state = Self::load(dir)?;
+        if !current && !state.service {
+            return Err("the background service has stopped".into());
+        }
+        let removed = state.remove(key)?;
+        if removed.is_some() {
+            state.save(dir)?;
+        }
+        Ok(removed)
+    }
+
+    // A concurrent switch can hold the lock throughout its SSH probe. Never
+    // stall the event loop or shutdown. Retry the same bounded batch later.
+    pub fn try_forget_ids(dir: &Path, ids: &[String]) -> Result<bool, String> {
+        let _guard = match lock_update(dir, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(format!("cannot lock session: {e}")),
+        };
+        let mut state = Self::load(dir)?;
+        if !state.scope.is_empty() {
+            let before = state.routes.len();
+            for id in ids {
+                state.remove(ScopeKey::Value(id))?;
+            }
+            if state.routes.len() != before {
+                state.save(dir)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn remove(&mut self, key: ScopeKey<'_>) -> Result<Option<usize>, String> {
+        if self.scope.is_empty() {
+            return Err("scope is disabled for this session".into());
+        }
+        let index = match key {
+            ScopeKey::Number(0) => return Err("cannot forget the default @0".into()),
+            ScopeKey::Number(number) => self.index(number).ok(),
+            ScopeKey::Value(value) if valid_value(value) => self.find(value),
+            ScopeKey::Value(_) => return Err("invalid scope ID".into()),
+        };
+        Ok(index.map(|i| self.routes.remove(i).number))
+    }
+
+    // Under update_lock, return a snapshot index, never a public scope number.
     pub fn register(&mut self, value: &str) -> Result<usize, String> {
         if let Some(id) = self.find(value) {
             return Ok(id);
@@ -285,7 +357,10 @@ impl State {
         if id > MAX_SCOPES {
             return Err("too many scope IDs".into());
         }
+        let number = self.next_number;
+        self.next_number = number.checked_add(1).ok_or("scope number exhausted")?;
         self.routes.push(Route {
+            number,
             value: value.into(),
             current: self.routes[0].current.clone(),
             previous: String::new(),
@@ -371,9 +446,16 @@ impl State {
         if data.len() > MAX_STATE || data.contains(['\0', '\r']) {
             return Err("invalid session state".into());
         }
-        let scoped = data.starts_with(SCOPED);
+        let numbered = data.starts_with(NUMBERED);
+        let scoped = numbered || data.starts_with(SCOPED);
         let mut fields = data
-            .strip_prefix(if scoped { SCOPED } else { FORMAT })
+            .strip_prefix(if numbered {
+                NUMBERED
+            } else if scoped {
+                SCOPED
+            } else {
+                FORMAT
+            })
             .ok_or("incompatible session version. Exit the old session and restart pxsh")?
             .split_terminator('\n');
         let mut next = || fields.next().ok_or("incomplete session state");
@@ -389,11 +471,29 @@ impl State {
                 "tty" => false,
                 _ => return Err("invalid session state".into()),
             };
-            while let Ok(value) = next() {
+            let number = |s: &str| s.parse::<usize>().map_err(|_| "invalid scope number");
+            if numbered {
+                state.next_number = number(next()?)?;
+                if state.next_number == 0 {
+                    return Err("invalid scope number".into());
+                }
+            }
+            while let Ok(field) = next() {
                 if state.routes.len() > MAX_SCOPES {
                     return Err("invalid session state".into());
                 }
+                let (number, value) = if numbered {
+                    let n = number(field)?;
+                    if n <= state.routes.last().unwrap().number || n >= state.next_number {
+                        return Err("invalid scope number".into());
+                    }
+                    (n, next()?)
+                } else {
+                    state.next_number += 1;
+                    (state.routes.len(), field)
+                };
                 state.routes.push(Route {
+                    number,
                     value: value.into(),
                     current: next()?.into(),
                     previous: next()?.into(),
@@ -413,7 +513,14 @@ impl State {
         }
         let scoped = !self.scope.is_empty();
         let mut data = String::with_capacity(256);
-        data.push_str(if scoped { SCOPED } else { FORMAT });
+        let numbered = self.next_number != self.routes.len();
+        data.push_str(if numbered {
+            NUMBERED
+        } else if scoped {
+            SCOPED
+        } else {
+            FORMAT
+        });
         let mut line = |s: &str| {
             data.push_str(s);
             data.push('\n');
@@ -424,7 +531,13 @@ impl State {
         if scoped {
             line(&self.scope);
             line(if self.service { "service" } else { "tty" });
+            if numbered {
+                line(&self.next_number.to_string());
+            }
             for r in &self.routes[1..] {
+                if numbered {
+                    line(&r.number.to_string());
+                }
                 line(&r.value);
                 line(&r.current);
                 line(&r.previous);
@@ -533,6 +646,41 @@ mod tests {
     }
 
     #[test]
+    fn forget_recovers_capacity_and_preserves_numbers() {
+        let runtime = Runtime::create(&env::temp_dir()).unwrap();
+        let dir = &runtime.dir;
+        let mut state = State::new(String::new(), "dev".into());
+        state.configure("TASK_ID").unwrap();
+        for i in 1..=MAX_SCOPES {
+            state.register(&i.to_string()).unwrap();
+        }
+        assert!(state.register("extra").is_err());
+        state.routes[1].current = "gpu".into();
+        state.routes[1].previous = "local".into();
+        state.routes[2].previous = "gpu".into();
+        state.save(dir).unwrap();
+        assert!(fs::read_to_string(dir.join("state"))
+            .unwrap()
+            .starts_with(SCOPED));
+        assert!(State::forget(dir, true, ScopeKey::Number(0)).is_err());
+        assert_eq!(
+            State::forget(dir, true, ScopeKey::Value("1")).unwrap(),
+            Some(1)
+        );
+        let mut state = State::load(dir).unwrap();
+        assert!(state.index(1).is_err());
+        assert_eq!(state.routes[state.index(2).unwrap()].previous, "gpu");
+        let index = state.register("1").unwrap();
+        assert_eq!(state.routes[index].number, MAX_SCOPES + 1);
+        assert_eq!(state.routes[index].current, "dev");
+        assert!(state.routes[index].previous.is_empty());
+        assert!(state.register("extra").is_err());
+        state.save(dir).unwrap();
+        let state = State::load(dir).unwrap();
+        assert_eq!(state.index(MAX_SCOPES + 1).unwrap(), MAX_SCOPES);
+    }
+
+    #[test]
     fn session_lifecycle() {
         let run = Runtime::create(&env::temp_dir()).unwrap();
         let dir = run.dir.clone();
@@ -562,6 +710,10 @@ mod tests {
             "pxsh/3\n\ndev\n\nID\ntty\nalpha\nlocal\n",
             "pxsh/3\n\ndev\n\nID\nservice\na\x1bb\nlocal\n\n",
             "pxsh/3\n\ndev\n\nID\ntty\nalpha\nlocal\n-o\n",
+            "pxsh/4\n\ndev\n\nID\ntty\n0\n",
+            "pxsh/4\n\ndev\n\nID\ntty\n2\n0\nalpha\nlocal\n\n",
+            "pxsh/4\n\ndev\n\nID\ntty\n2\n2\nalpha\nlocal\n\n",
+            "pxsh/4\n\ndev\n\nID\ntty\n3\n1\na\nlocal\n\n1\nb\nlocal\n\n",
         ] {
             fs::write(&path, invalid).unwrap();
             assert!(State::load(&dir).is_err());

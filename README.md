@@ -42,7 +42,7 @@ The static binary uses the system OpenSSH client and Bash. `doctor` checks local
 
 **Upgrading from 0.7.0** — Restart running agents and their services under pxsh 0.7.1. Existing systemd units need no changes.
 
-**Upgrading from earlier versions** — Close old sessions and update scripts and service units. Direct terminals now use `pxsh [HOST]` and both local launch modes use `pxsh run HOST [PROGRAM [ARGS...]]`. The old `enter` and `use` commands and the `--` separator are gone. Specify a target for every `run`. Put `-F FILE`, `--scope NAME`, `--path` or `--follow` before `run` or between `run` and `HOST`. Arguments after the program belong to that program.
+**Upgrading from earlier versions** — Close old sessions and update scripts and service units. Direct terminals now use `pxsh [HOST]` and both local launch modes use `pxsh run HOST [PROGRAM [ARGS...]]`. The old `enter` and `use` commands and the `--` separator are gone. Specify a target for every `run`. Put `-F FILE`, `--scope NAME`, `--adapter FILE`, `--path` or `--follow` before `run` or between `run` and `HOST`. Arguments after the program belong to that program.
 
 ## SSH and forwarding
 
@@ -85,6 +85,7 @@ In an interactive pxsh terminal, **type a full command at the start of a fresh l
 | `pxsh switch linux-b` / `pxsh switch local` / `pxsh switch -` | Select a host, the client or the previous target. |
 | `pxsh switch @1 linux-b` / `pxsh switch @1 -` | Change only conversation 1 or restore its previous target. |
 | `pxsh switch --id VALUE HOST` | Assign a host by conversation ID, even before the first Bash call. |
+| `pxsh forget @N` / `pxsh forget --id VALUE` | Remove the assignment and its history without renumbering other scopes. |
 | `pxsh status` / `pxsh list` | Show assignments or list hosts. |
 | `pxsh scope` / `pxsh scope NAME` / `pxsh scope off` | Inspect, set or clear the conversation variable. |
 | `pxsh local [--path] PROGRAM [ARGS...]` | From a direct or login terminal, start a local program with Bash forwarding. Confirm with `y` at `[y/N]`. Quoted arguments work without shell expansion. |
@@ -101,6 +102,7 @@ To return from an SSH host, send **`pxsh switch local` as one Bash tool call**. 
 For a managed `bash -c` or `bash -lc` invocation, pxsh handles these standalone commands on the client regardless of the active target.
 
 - `pxsh switch HOST`, `pxsh switch -`, `pxsh switch @N HOST`, `pxsh switch --id VALUE HOST`
+- `pxsh forget @N`, `pxsh forget --id VALUE`
 - `pxsh status`, `pxsh list`, `pxsh help`, `pxsh --help`, `pxsh -h`, `pxsh --version`
 
 Use one plain command per call. Pipelines, expansions, scripts and compound commands such as `pxsh switch local && hostname` follow normal Bash routing. So do `pxsh run` and `pxsh exec`.
@@ -122,6 +124,28 @@ Direct status queries are read-only. An agent's first Bash call registers its ID
 - `@0` is the default for missing or empty values. Each new ID inherits that default on its first Bash call. Typing `pxsh switch linux-b` interactively changes `@0` and leaves registered conversations alone.
 - When a local program invokes `pxsh switch linux-b` directly, the command uses the caller's conversation variable, falling back to `@0` within the session.
 - Changing the variable name, disabling scope or restarting pxsh clears assignments. IDs appear in status output and session files. Never use a secret as the identifier. Children must inherit `PXSH_SESSION_DIR` and have access to the session files.
+
+### Release a scope
+
+Use `pxsh forget @1` or `pxsh forget --id abc123` to remove one assignment and its previous target. Use the full, case-sensitive ID. The default `@0` is protected. Forgetting an absent entry has no effect. A standalone managed Bash call to `forget` does not register its caller.
+
+Other scope numbers and running commands stay unchanged. The limit is 1024 **active** IDs. A deleted number stays unused until the scope table is reset. If the ID returns, it gets a new number and inherits the current default. After the first deletion, use the updated pxsh binary for all commands in that session.
+
+### External scope events
+
+Optionally pass a trusted executable path with `--scope NAME`. For example, wrap a launcher that leaves a background service running.
+
+```sh
+pxsh --scope TASK_ID --adapter /path/to/adapter --follow run local ./start-service
+```
+
+pxsh starts the executable locally without arguments. Its stdin is closed to user input. Write logs to stderr. Write one UTF-8 JSON object per line to stdout and flush each line.
+
+```json
+{"event":"forget","id":"abc123"}
+```
+
+This is equivalent to `pxsh forget --id abc123` in the owning session. Send it only when the application retires the ID. Invalid or unknown events, lines over 8192 bytes and duplicate removals are ignored. The adapter may exit without stopping the program. pxsh stops the adapter on exit and excludes it from `--follow`. No adapter is bundled or started by default.
 
 ### Background services
 
@@ -166,7 +190,7 @@ For account-wide use, first record your current shell with `getent passwd "$(id 
 
 ## Build and package
 
-Requires Linux, Rust 1.85 or newer, Cargo and Make. Tests also use Python 3, Bash and Linux PTYs. The only external Rust crate is `libc`.
+Requires Linux, Rust 1.85 or newer, Cargo and Make. Tests also use Python 3, Bash and Linux PTYs. The direct Rust dependencies are `libc` and `serde_json`.
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"

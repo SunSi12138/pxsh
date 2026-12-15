@@ -1,4 +1,4 @@
-//! Linux process and terminal primitives. pxsh is deliberately single-threaded:
+//! Linux process and terminal primitives. Pane launches are single-threaded:
 //! forked children always exec or _exit and never drop the parent's runtime.
 use libc::{self as c, pid_t};
 use std::{
@@ -314,8 +314,9 @@ impl Child {
         let mut last = 0;
         loop {
             let mut status = 0;
-            // SAFETY: status is writable. Only this controller waits for children.
-            let pid = unsafe { c::waitpid(-1, &mut status, c::WNOHANG) };
+            // SAFETY: status is writable. Exclude the optional adapter owned
+            // by the other thread, including its exit status and lifetime.
+            let pid = unsafe { c::waitpid(-1, &mut status, c::WNOHANG | c::__WNOTHREAD) };
             if pid > 0 {
                 let code = exit_code(status);
                 if pid == self.pid {

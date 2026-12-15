@@ -42,7 +42,7 @@ pxsh list
 
 **从 0.7.0 升级**后，在 pxsh 0.7.1 下重新启动正在运行的 Agent 和相关服务。原有 systemd 配置无需修改。
 
-**从更早版本升级**时，先退出旧会话，更新脚本和服务配置。直接进入终端统一用 `pxsh [HOST]`，两种本地启动方式统一用 `pxsh run HOST [PROGRAM [ARGS...]]`。旧的 `enter`、`use` 命令和 `--` 分隔符已移除。`run` 必须指定目标。`-F FILE`、`--scope NAME`、`--path` 和 `--follow` 可以放在 `run` 之前或 `run` 与 `HOST` 之间。程序名之后的参数全部交给该程序。
+**从更早版本升级**时，先退出旧会话，更新脚本和服务配置。直接进入终端统一用 `pxsh [HOST]`，两种本地启动方式统一用 `pxsh run HOST [PROGRAM [ARGS...]]`。旧的 `enter`、`use` 命令和 `--` 分隔符已移除。`run` 必须指定目标。`-F FILE`、`--scope NAME`、`--adapter FILE`、`--path` 和 `--follow` 可以放在 `run` 之前或 `run` 与 `HOST` 之间。程序名之后的参数全部交给该程序。
 
 ## SSH 和 Bash 转发
 
@@ -85,6 +85,7 @@ pxsh -F ~/.ssh/config run linux-a codex
 | `pxsh switch linux-b` / `pxsh switch local` / `pxsh switch -` | 切到指定主机、本机或上一目标。 |
 | `pxsh switch @1 linux-b` / `pxsh switch @1 -` | 只切换第 1 个对话，或恢复它的上一目标。 |
 | `pxsh switch --id VALUE HOST` | 按对话标识指定主机，也可在首次调用 Bash 前预先分配。 |
+| `pxsh forget @N` / `pxsh forget --id VALUE` | 删除指定记录及其历史目标，保留其他编号。 |
 | `pxsh status` / `pxsh list` | 查看分配情况，或列出主机。 |
 | `pxsh scope` / `pxsh scope NAME` / `pxsh scope off` | 查看、设置或关闭用于区分对话的环境变量。 |
 | `pxsh local [--path] PROGRAM [ARGS...]` | 在直接进入的终端或登录终端中启动本地程序，转发其 Bash 调用。看到 `[y/N]` 时输入 `y` 确认。参数可带引号，不执行 Shell 展开。 |
@@ -101,6 +102,7 @@ pxsh -F ~/.ssh/config run linux-a codex
 当 Agent 通过 pxsh 托管的 `bash -c` 或 `bash -lc` 单独执行以下命令时，无论当前目标是哪台主机，pxsh 都在本机处理。
 
 - `pxsh switch HOST`、`pxsh switch -`、`pxsh switch @N HOST`、`pxsh switch --id VALUE HOST`
+- `pxsh forget @N`、`pxsh forget --id VALUE`
 - `pxsh status`、`pxsh list`、`pxsh help`、`pxsh --help`、`pxsh -h`、`pxsh --version`
 
 每次只传一条简单命令。管道、Shell 展开、脚本和 `pxsh switch local && hostname` 这类组合命令仍按当前目标执行。`pxsh run` 和 `pxsh exec` 也遵循原有转发规则。
@@ -122,6 +124,28 @@ pxsh --scope CODEX_THREAD_ID run local codex --no-daemon
 - 变量缺失或为空时使用默认目标 `@0`。新标识第一次调用 Bash 时继承当时的默认目标。在终端直接输入 `pxsh switch linux-b` 只改 `@0`，已登记对话不受影响。
 - 本地程序直接调用 `pxsh switch linux-b` 时，命令会按调用者的对话变量选择目标。会话内没有对话标识时使用 `@0`。
 - 更换变量名、关闭 scope 或重启 pxsh 都会清空对话分配。标识会显示在状态列表中并写入会话文件，请勿使用敏感信息。子进程需继承 `PXSH_SESSION_DIR` 且能访问会话文件。
+
+### 释放 Scope 记录
+
+用 `pxsh forget @1` 或 `pxsh forget --id abc123` 删除一条记录的当前目标和上一个目标。请使用区分大小写的完整 ID。默认目标 `@0` 不能删除。重复删除不存在的记录没有副作用。在托管 Bash 中单独执行 `forget` 不会登记调用者。
+
+删除不会中断正在执行的命令，也不会改变其他记录的编号。最多可同时保留 1024 个 ID。删除会立即释放容量，清空整张分配表前不会复用旧编号。同一 ID 再次出现时会获得新编号，并继承当时的默认目标。首次删除后，请统一使用新版 pxsh 管理该会话。
+
+### 外部 Scope 事件
+
+启用 `--scope NAME` 时，可用 `--adapter` 指定可信的本地可执行文件。以下示例适用于启动器派生后台服务后退出的场景。
+
+```sh
+pxsh --scope TASK_ID --adapter /path/to/adapter --follow run local ./start-service
+```
+
+pxsh 不带参数启动适配器，标准输入接到 `/dev/null`。日志写入 stderr，stdout 只发送 UTF-8 JSON Lines，每行一个对象，发送后刷新缓冲区。
+
+```json
+{"event":"forget","id":"abc123"}
+```
+
+该事件等同于在所属会话中执行 `pxsh forget --id abc123`。只在应用确认 ID 已失效时发送。无效事件、未知事件、超过 8192 字节的行和重复删除都会被忽略。适配器异常退出不会中断主程序，也不会延长 `--follow` 的等待时间。pxsh 退出时会清理适配器。默认不启动适配器，项目也不附带适配器。
 
 ### 后台服务
 
@@ -166,7 +190,7 @@ pxsh switch @0 local
 
 ## 构建和打包
 
-需要 Linux、Rust 1.85 或更高版本、Cargo 和 Make。测试还会用到 Python 3、Bash 和 Linux 伪终端。唯一外部 Rust crate 是 `libc`。
+需要 Linux、Rust 1.85 或更高版本、Cargo 和 Make。测试还会用到 Python 3、Bash 和 Linux 伪终端。直接依赖的 Rust crate 为 `libc` 和 `serde_json`。
 
 ```sh
 rustup target add "$(uname -m)-unknown-linux-musl"

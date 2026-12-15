@@ -1,3 +1,4 @@
+mod adapter;
 mod hosts;
 mod input;
 mod login;
@@ -33,22 +34,24 @@ const HELP: &str = r#"SSH terminals and per-session Bash forwarding on Linux
   pxsh switch HOST                   Switch the caller's target (- for previous)
   pxsh switch @N HOST                Switch assignment N (@0 is the default)
   pxsh switch --id VALUE HOST        Assign a target by scope value
+  pxsh forget @N | --id VALUE        Remove a scope assignment and its history
   pxsh [-F FILE] doctor              Check local requirements and strict SSH config
   pxsh --login                       Start a login shell
   pxsh --version                     Print the version
 
 Options before the command or between run and HOST:
-  -F FILE       Use this OpenSSH configuration
-  --scope NAME  Separate Bash targets by environment variable
-  --path        Forward via PATH and SHELL only (run, absolute paths stay local)
-  --follow      Wait for background descendants (run with a program, no prompt)
+  -F FILE         Use this OpenSSH configuration
+  --scope NAME    Separate Bash targets by environment variable
+  --adapter FILE  Read JSON Lines from a local executable (requires --scope)
+  --path          Forward via PATH and SHELL only (run, absolute paths stay local)
+  --follow        Wait for background descendants (run with a program, no prompt)
 
 exec and forwarded Bash request a remote PTY when all three streams are terminals.
 Use exec -t to force a PTY or exec -T to disable it.
 
 In an interactive session, type pxsh switch, pxsh status or pxsh help at line start.
 A leading space passes the line to the foreground program.
-In managed Bash calls, run pxsh switch, status or list as a standalone command.
+In managed Bash calls, run pxsh switch, forget, status or list as a standalone command.
 Direct file operations by local programs stay local. See pxsh(1) for details."#;
 
 fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Result<Command, String> {
@@ -148,7 +151,7 @@ fn management(script: &str) -> Option<Vec<String>> {
     let words = rest.split_ascii_whitespace();
     if !matches!(
         words.clone().next()?,
-        "switch" | "status" | "list" | "help" | "-h" | "--help" | "--version"
+        "switch" | "forget" | "status" | "list" | "help" | "-h" | "--help" | "--version"
     ) {
         return None;
     }
@@ -162,12 +165,17 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
     let dir = env::var_os("PXSH_SESSION_DIR")
         .map(PathBuf::from)
         .ok_or("no active session, refusing to run locally")?;
-    let (file, target) = State::destination(&dir)?;
     let command = remote::command(&args);
-    if let Ok(Some(script)) = command {
-        if let Some(control) = management(script) {
-            return cli(&control, file);
+    let control = command.ok().flatten().and_then(management);
+    // Forget must work even at capacity and must not register the caller.
+    if let Some(words) = &control {
+        if words[0] == "forget" {
+            return cli(words, String::new());
         }
+    }
+    let (file, target) = State::destination(&dir)?;
+    if let Some(words) = control {
+        return cli(&words, file);
     }
     if target == LOCAL {
         let mut bash = platform::native_bash(Some(&dir), login)?;
@@ -198,6 +206,7 @@ fn output(msg: fmt::Arguments<'_>) -> Result<(), String> {
 
 fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
     let mut scope = None;
+    let mut adapter = None;
     let (mut run, mut path_only, mut follow) = (false, false, false);
     while let Some((flag, rest)) = args.split_first() {
         args = match flag.as_str() {
@@ -229,6 +238,19 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
                 }
                 tail
             }
+            "--adapter" => {
+                let (path, tail) = rest
+                    .split_first()
+                    .ok_or("--adapter requires an executable path")?;
+                let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+                if !platform::executable(&path) {
+                    return Err(format!("adapter is not executable: {}", path.display()));
+                }
+                if adapter.replace(path).is_some() {
+                    return Err("specify --adapter only once".into());
+                }
+                tail
+            }
             "--path" if !path_only => {
                 path_only = true;
                 rest
@@ -241,6 +263,9 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
         };
     }
 
+    if adapter.is_some() && matches!(scope, None | Some("off")) {
+        return Err("--adapter requires --scope NAME".into());
+    }
     if run {
         let usage = "usage: pxsh run HOST [PROGRAM [ARGS...]]";
         let [host, program @ ..] = args else {
@@ -257,7 +282,7 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
             _ if follow => Mode::Follow(program, path_only),
             _ => Mode::Client(Local::Program(program), path_only),
         };
-        return session::run(file, target, mode, scope);
+        return session::run(file, target, mode, scope, adapter.as_deref());
     }
     if path_only || follow {
         return Err("--path and --follow require run".into());
@@ -265,7 +290,12 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
     let (cmd, rest) = args
         .split_first()
         .map_or(("", &[][..]), |(c, r)| (c.as_str(), r));
-    if scope.is_some() && matches!(cmd, "list" | "status" | "switch" | "exec" | "doctor") {
+    if scope.is_some()
+        && matches!(
+            cmd,
+            "list" | "status" | "switch" | "forget" | "exec" | "doctor"
+        )
+    {
         return Err("--scope requires a new session".into());
     }
     match cmd {
@@ -298,6 +328,7 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
                 ))?;
             }
         }
+        "forget" => output(format_args!("{}\n", session::forget_selected(rest)?))?,
         "switch" => {
             let _signals = sys::Signals::new()?;
             output(format_args!("{}\n", session::switch(rest)?))?;
@@ -328,7 +359,7 @@ fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
                 [h] => Hosts::target(h)?,
                 _ => return Err("usage: pxsh [HOST]".into()),
             };
-            return session::run(file, t, Mode::Enter, scope);
+            return session::run(file, t, Mode::Enter, scope, adapter.as_deref());
         }
     }
     Ok(0)

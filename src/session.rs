@@ -1,9 +1,10 @@
 use crate::{
+    adapter::Adapter,
     hosts::Hosts,
     input::Input,
     platform::{self, Local},
     ssh,
-    state::{self, Route, Runtime, State},
+    state::{self, Route, Runtime, ScopeKey, State},
     sys::{self, Child, Signals, Terminal},
     LOCAL,
 };
@@ -69,6 +70,23 @@ pub fn switch(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn forget(dir: &Path, current: bool, args: &[String]) -> Result<String, String> {
+    let key = match args {
+        [id] if id.starts_with('@') => ScopeKey::Number(scope_id(id)?),
+        [flag, value] if flag == "--id" => ScopeKey::Value(value),
+        _ => return Err("usage: pxsh forget @N | --id VALUE".into()),
+    };
+    Ok(match State::forget(dir, current, key)? {
+        Some(id) => format!("forgot @{id}"),
+        None => "scope not found".into(),
+    })
+}
+
+pub fn forget_selected(args: &[String]) -> Result<String, String> {
+    let session = state::select()?;
+    forget(&session.dir, session.current, args)
+}
+
 fn change_target(
     dir: &Path,
     current: bool,
@@ -82,7 +100,7 @@ fn change_target(
     if !current && !state.service {
         return Err("the background service has stopped".into());
     }
-    let id = match target {
+    let index = match target {
         Target::Current => match state.value()? {
             Some(value) => state.register(&value)?,
             None if current => 0,
@@ -92,13 +110,13 @@ fn change_target(
                 )
             }
         },
-        Target::Number(id) => id,
+        Target::Number(id) => state.index(id)?,
         Target::Value(_) if state.scope.is_empty() => {
             return Err("scope is disabled for this session".into())
         }
         Target::Value(value) => state.register(value)?,
     };
-    let route = state.routes.get_mut(id).ok_or("invalid scope number")?;
+    let route = &mut state.routes[index];
     let next = if destination == "-" {
         if route.previous.is_empty() {
             return Err("no previous target".into());
@@ -110,16 +128,17 @@ fn change_target(
     if next != route.current {
         Hosts::check_local(&state.file, &next)?;
         // 已经打开的交互终端可以直接恢复，不要求重新通过非交互认证。
-        if id != 0 || !retained.iter().any(|p| p.host.as_ref() == Some(&next)) {
+        if index != 0 || !retained.iter().any(|p| p.host.as_ref() == Some(&next)) {
             probe(&state.file, &next)
                 .map_err(|e| format!("switch failed: {}, keeping {} ({e})", next, route.current))?;
         }
         route.previous = std::mem::replace(&mut route.current, next);
         state.save(dir)?;
-    } else if id == before {
+    } else if index == before {
         state.save(dir)?;
     }
-    Ok((id, state.routes.swap_remove(id)))
+    let route = state.routes.swap_remove(index);
+    Ok((route.number, route))
 }
 
 enum Picker {
@@ -371,8 +390,8 @@ impl Session {
         self.prompt()
     }
     fn pick_host(&mut self, id: usize) -> Result<(), String> {
-        if id > 0 && id >= State::load(&self.runtime.dir)?.routes.len() {
-            return Err("invalid scope number".into());
+        if id > 0 {
+            State::load(&self.runtime.dir)?.index(id)?;
         }
         let hosts = Hosts::read(&self.file)?;
         self.say(&crate::inventory(&hosts, true));
@@ -438,6 +457,7 @@ impl Session {
                 }
             }
             "list" if rest.is_empty() => self.say(&crate::inventory(&Hosts::read(&self.file)?, false)),
+            "forget" => self.say(&forget(&self.runtime.dir, true, rest)?),
             "switch" => match rest {
                 [] => {
                     let state = State::load(&self.runtime.dir)?;
@@ -468,7 +488,7 @@ impl Session {
                 return self.pick(Picker::Launch(argv.to_vec(), path));
             }
             "help" if rest.is_empty() => self.say(
-                "pxsh switch [@N | --id VALUE] [HOST|-] · pxsh scope [NAME|off]\npxsh status · pxsh list · pxsh local [--path] PROGRAM · pxsh exit",
+                "pxsh switch [@N | --id VALUE] [HOST|-] · pxsh forget @N | --id VALUE · pxsh scope [NAME|off]\npxsh status · pxsh list · pxsh local [--path] PROGRAM · pxsh exit",
             ),
             _ => return Err("unknown command or arguments, type pxsh help".into()),
         }
@@ -559,6 +579,7 @@ impl Session {
         &mut self,
         signals: &mut Signals,
         mut changes: Option<std::fs::File>,
+        mut adapter: Adapter,
     ) -> Result<i32, String> {
         let mut fds = Vec::new();
         while self.exit.is_none() {
@@ -568,6 +589,7 @@ impl Session {
             fds.push(sys::interest(
                 changes.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             ));
+            fds.push(sys::interest(adapter.fd()));
             fds.extend(self.panes.iter().map(|p| sys::interest(p.child.fd())));
             // Only fall back to a periodic refresh when a watch cannot be created.
             let timeout = if !self.tty.enabled() || changes.is_some() {
@@ -575,7 +597,7 @@ impl Session {
             } else {
                 250
             };
-            let ready = sys::poll(&mut fds, timeout)?;
+            let ready = sys::poll(&mut fds, adapter.timeout(timeout))?;
             if fds[1].revents != 0 {
                 while let Some(sig) = signals.next()? {
                     match sig {
@@ -592,6 +614,7 @@ impl Session {
                     }
                 }
             }
+            adapter.update(&self.runtime.dir, fds[3].revents != 0);
             let mut refresh = !ready || fds[2].revents != 0;
             if fds[2].revents != 0 {
                 if let Some(file) = changes.as_mut() {
@@ -610,7 +633,7 @@ impl Session {
                 self.sync(true)?;
             }
             let active = self.active();
-            for (i, fd) in fds[3..].iter().enumerate() {
+            for (i, fd) in fds[4..].iter().enumerate() {
                 if fd.revents != 0 {
                     self.panes[i].read(!self.editing && active == Some(i))?;
                 }
@@ -621,9 +644,10 @@ impl Session {
             // A synchronous probe can consume SIGCHLD for another pane.
             if fds[1].revents != 0
                 || fds[0].revents != 0
-                || fds[3..].iter().any(|p| p.revents & c::POLLHUP != 0)
+                || fds[4..].iter().any(|p| p.revents & c::POLLHUP != 0)
             {
                 self.reap()?;
+                adapter.reap();
             }
         }
         Ok(self.exit.unwrap_or(0))
@@ -642,6 +666,7 @@ pub fn run(
     current: String,
     mode: Mode<'_>,
     scope: Option<&str>,
+    adapter: Option<&Path>,
 ) -> Result<i32, String> {
     Hosts::check_local(&file, &current)?;
     let mut signals = Signals::new()?;
@@ -663,7 +688,12 @@ pub fn run(
                 path_only,
                 None,
             )?;
-            return child.follow(&mut signals);
+            return match adapter {
+                Some(path) => {
+                    crate::adapter::follow(path, &runtime.dir, || child.follow(&mut signals))
+                }
+                None => child.follow(&mut signals),
+            };
         }
         Mode::Client(local, path_only) => Some((local, path_only)),
         Mode::Enter | Mode::Login => None,
@@ -704,7 +734,7 @@ pub fn run(
         session.say(&format!("{}  ·  pxsh help", session.status()));
         session.sync(true)?;
     }
-    session.events(&mut signals, changes)
+    session.events(&mut signals, changes, Adapter::start(adapter))
 }
 
 // Parse the local control bar only. Shell commands are never expanded here.

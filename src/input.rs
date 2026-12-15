@@ -4,6 +4,7 @@ use crate::sys;
 
 const COMMANDS: &[&[u8]] = &[
     b"pxsh switch",
+    b"pxsh forget",
     b"pxsh status",
     b"pxsh list",
     b"pxsh scope",

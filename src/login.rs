@@ -54,7 +54,8 @@ pub fn start(args: &[OsString], login: bool) -> Result<i32, String> {
         } else {
             default_host(true)
         };
-        match target.and_then(|host| session::run(String::new(), host, session::Mode::Login, None))
+        match target
+            .and_then(|host| session::run(String::new(), host, session::Mode::Login, None, None))
         {
             Ok(code @ (126 | 255)) => sys::send(
                 2,

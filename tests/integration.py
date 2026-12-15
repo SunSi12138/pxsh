@@ -231,7 +231,7 @@ class PxshTests(unittest.TestCase):
     def test_help(self):
         help_text = self.cli("--help").stdout.decode()
         for fragment in ("pxsh [HOST]", "pxsh run HOST [PROGRAM [ARGS...]]",
-                         "--scope", "--path", "--follow"):
+                         "--scope", "--path", "--follow", "--adapter", "pxsh forget"):
             self.assertIn(fragment, help_text)
         self.assertRegex(help_text, r"pxsh exec \[-t\s*\|\s*-T\] HOST 'COMMAND'")
         self.assertNotRegex(help_text, r"pxsh (?:\[?enter|use|scopes)\b|HOST -- PROGRAM|[\u4e00-\u9fff]")
@@ -684,9 +684,11 @@ if host == "gpu" and cmd == ["exit 0"]:
         term.wait_exit()
         self.assertEqual(list((self.root / "rt/pxsh").iterdir()), [])
 
-    def start_service(self, host, *program, follow=False):
+    def start_service(self, host, *program, follow=False, adapter=None):
         before = set(self.runtime.glob("*"))
         flags = ["--follow"] if follow else []
+        if adapter:
+            flags.extend(["--adapter", adapter])
         proc = subprocess.Popen(
             [BINARY, "--scope", "TASK_ID", "run", *flags, "--path", host, *program],
             cwd=self.cwd, env=self.env, start_new_session=True,
@@ -724,6 +726,236 @@ if host == "gpu" and cmd == ["exit 0"]:
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(out, b"")
         self.assertFalse(directory.exists())
+
+    def test_forget_stable_numbers_and_history(self):
+        proc, directory, task = self.start_service("dev", "pxsh-probe")
+        task("alpha", "dev")
+        task("beta", "dev")
+        self.cli("switch", "@1", "gpu")
+        self.cli("switch", "@2", "local")
+        for args in [("@0",), ("@00",), ("1",), ("@",), ("--id", ""), ("--id", "a b"), ()]:
+            self.cli("forget", *args, code=125)
+        self.assertEqual(self.cli("forget", "@1").stdout, b"forgot @1\n")
+        self.cli("switch", "@1", "gpu", code=125)
+        task("beta", "local")
+        self.env["TASK_ID"] = "beta"
+        self.assertIn(b"@2  beta  local  [current]", self.cli("status").stdout)
+        self.cli("switch", "@2", "-")
+        task("beta", "dev")
+        self.cli("switch", "@0", "local")
+        task("alpha", "local")
+        self.cli("switch", "@3", "-", code=125)
+        self.cli("forget", "@1")
+        self.assertIn(b"@3  alpha  local", self.cli("status").stdout)
+        self.cli("forget", "--id", "beta")
+        self.cli("forget", "--id", "beta")
+        self.assertNotIn(b"beta", self.cli("status").stdout)
+        self.cli("forget", "--id", "alpha")
+        task("beta", "local")
+        self.assertIn(b"@4  beta  local", self.cli("status").stdout)
+        self.stop_service(proc, directory)
+
+    def test_forget_bash_control_and_inflight(self):
+        program = r"""
+import os, subprocess, time
+from pathlib import Path
+os.environ["TASK_ID"] = "alpha"
+def call(script):
+    return subprocess.check_output(["bash", "-lc", script], text=True)
+assert "gpu" in call("pxsh switch gpu")
+done = Path("done").resolve()
+ready = Path("ready").resolve()
+job = subprocess.Popen(["bash", "-c", f'touch "{ready}"; while ! test -f "{done}"; do sleep 0.01; done; echo "$TEST_HOST"'], stdout=subprocess.PIPE)
+try:
+    for _ in range(200):
+        if ready.exists(): break
+        time.sleep(.01)
+    assert ready.exists()
+    assert "forgot @1" in call("pxsh forget --id alpha")
+    assert "scope not found" in call("pxsh forget @1")
+    assert call('echo "$TEST_HOST"') == "dev\n"
+    assert "@2  alpha  dev" in call("pxsh status")
+    assert subprocess.check_output(["bash", "-c", "pxsh forget @2 && echo remote"]) == b"remote\n"
+    assert "forgot @2" in call("pxsh forget @2")
+finally:
+    done.touch()
+assert job.communicate(timeout=2) == (b"gpu\n", None)
+"""
+        # Compound commands must run remotely. Install a harmless mock there.
+        mock = self.root / "server/pxsh"
+        mock.write_text("#!/bin/sh\nexit 0\n")
+        mock.chmod(0o700)
+        self.cli("--scope", "TASK_ID", "run", "--path", "dev", sys.executable, "-c", program)
+
+    def test_forget_terminal(self):
+        term = self.run_shell("--path", "--scope", "TASK_ID")
+        term.control("switch --id abc gpu", "@1  abc  gpu")
+        term.control("switch --id def local", "@2  def  local")
+        term.control("forget @0", "cannot forget")
+        term.control("forget @1", "forgot @1")
+        term.control("switch @1", "invalid scope number")
+        term.control("switch @2", "Select target")
+        term.send("gpu\r")
+        term.expect("@2  def  gpu")
+        term.control("forget --id def", "forgot @2")
+        term.finish()
+
+    def adapter_program(self, body):
+        path = self.root / "adapter with spaces"
+        path.write_text("#!/usr/bin/python3\nimport os, sys, time\nfrom pathlib import Path\n"
+                        "assert sys.stdin.read() == ''\n"
+                        "print('adapter log', file=sys.stderr, flush=True)\n"
+                        "Path('adapter.pid').write_text(str(os.getpid()))\n" + body)
+        path.chmod(0o700)
+        return str(path)
+
+    def wait_until(self, check):
+        for _ in range(300):
+            if check():
+                return
+            time.sleep(.01)
+        self.fail("condition did not become true")
+
+    def test_adapter_pty_and_absolute_bash(self):
+        self.strict_or_skip()
+        adapter = self.adapter_program(r"""
+while not Path("go").exists(): time.sleep(.01)
+print('{"event":"forget","id":"alpha"}', flush=True)
+""")
+        term = self.run_shell("--scope", "TASK_ID", "--adapter", adapter)
+        term.control("switch --id alpha gpu", "@1  alpha  gpu")
+        term.check_target("gpu", "alpha", "/bin/bash")
+        directory, = self.runtime.iterdir()
+        (self.cwd / "go").touch()
+        self.wait_until(lambda: "alpha" not in (directory / "state").read_text())
+        term.check_target("dev", "alpha", "/bin/bash")
+        term.send("TASK_ID=alpha /bin/bash -c 'pxsh forget @2'\r")
+        term.expect("forgot @2")
+        term.finish()
+
+    def test_adapter_events(self):
+        adapter = self.adapter_program(r"""
+while not Path("go").exists(): time.sleep(.01)
+for line in [b'bad json', b'\xff', b'null', b'{"event":"other","id":"keep"}',
+             b'{"event":"forget","id":7}', b'{"event":"forget","id":"ke"}',
+             b'{"event":"forget","id":"keep"} trailing',
+             b'x'*20000+b'{"event":"forget","id":"keep"}']:
+    os.write(1, line + b'\n')
+os.write(1, b'{"id":"\\u4f60\\u597d","ev')
+time.sleep(.05)
+os.write(1, b'ent":"forget"}\r\n{"event":"forget","id":"gone"}\n')
+os.write(1, b'{"event":"forget","id":"gone"}\n{"event":"forget","id":"sentinel"}\n')
+os.write(1, b'{"event":"forget","id":"keep"')
+sys.exit(42)
+""")
+        proc, directory, task = self.start_service("dev", "pxsh-probe", adapter=adapter)
+        for name in ["keep", "7", "你好", "gone", "sentinel"]:
+            self.cli("switch", "--id", name, "gpu")
+        (self.cwd / "go").touch()
+        self.wait_until(lambda: b"sentinel" not in self.cli("status").stdout)
+        pid = int((self.cwd / "adapter.pid").read_text())
+        self.wait_until(lambda: not Path(f"/proc/{pid}").exists())
+        self.assertEqual(self.cli("status").stdout,
+                         b"Scope  TASK_ID\n@0  default  dev  [current]\n@1  keep  gpu\n@2  7  gpu\n")
+        task("gone", "dev")
+        task("keep", "gpu")
+        out, err = proc.communicate(b"quit\n", timeout=5)
+        self.assertEqual((out, proc.returncode), (b"", 0))
+        self.assertIn(b"adapter log", err)
+        self.assertFalse(directory.exists())
+
+    def test_adapter_does_not_extend_follow(self):
+        adapter = self.adapter_program(r"""
+while not Path("go").exists(): time.sleep(.01)
+print('{"event":"forget","id":"alpha"}', flush=True)
+time.sleep(60)
+""")
+        launch = "import subprocess; subprocess.Popen(['pxsh-probe'], start_new_session=True)"
+        proc, directory, task = self.start_service("local", sys.executable, "-c", launch,
+                                                   follow=True, adapter=adapter)
+        self.cli("switch", "--id", "alpha", "gpu")
+        task("alpha", "gpu")
+        (self.cwd / "go").touch()
+        self.wait_until(lambda: b"alpha" not in self.cli("status").stdout)
+        task("alpha", "local")
+        pid = int((self.cwd / "adapter.pid").read_text())
+        self.assertTrue(Path(f"/proc/{pid}").exists())
+        self.stop_service(proc, directory)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        args = ("--scope", "TASK_ID", "--adapter", adapter, "--follow", "run", "--path", "local")
+        self.cli(*args, "/bin/true", code=125)
+        self.cli(*args, "/bin/sh", "-c", "exit 42", code=42)
+
+    def test_adapter_failure_and_follow_status(self):
+        adapter = self.adapter_program("sys.exit(41)\n")
+        script = "import subprocess; subprocess.Popen(['/bin/sh', '-c', 'sleep .3; exit 17'], start_new_session=True)"
+        self.cli("--scope", "TASK_ID", "--follow", "run", "--adapter", adapter, "--path",
+                 "local", sys.executable, "-c", script, code=17)
+
+    def test_adapter_signal_cleanup(self):
+        adapter = self.adapter_program("time.sleep(60)\n")
+        proc, directory, _ = self.start_service("dev", "pxsh-probe", adapter=adapter)
+        path = self.cwd / "adapter.pid"
+        self.wait_until(lambda: path.exists() and path.read_text())
+        pid = int(path.read_text())
+        proc.terminate()
+        proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, 143)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertFalse(directory.exists())
+
+    def test_adapter_lock_contention_and_shutdown(self):
+        adapter = self.adapter_program(r"""
+for name in ("alpha", "beta"):
+    while not Path(name).exists(): time.sleep(.01)
+    print('{"event":"forget","id":"' + name + '"}', flush=True)
+    Path(name + ".sent").touch()
+time.sleep(60)
+""")
+        launch = "import subprocess; subprocess.Popen(['pxsh-probe'], start_new_session=True)"
+        for follow in (False, True):
+            with self.subTest(follow=follow):
+                program = (sys.executable, "-c", launch) if follow else ("pxsh-probe",)
+                proc, directory, task = self.start_service("dev", *program, follow=follow, adapter=adapter)
+                task("alpha", "dev")
+                task("beta", "dev")
+                for name in ("alpha", "beta"):
+                    with (directory / "update").open("r+") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        (self.cwd / name).touch()
+                        marker = self.cwd / (name + ".sent")
+                        self.wait_until(marker.exists)
+                        time.sleep(.08)
+                        self.assertIn(name.encode(), self.cli("status").stdout)
+                        marker.unlink()
+                        (self.cwd / name).unlink()
+                        if name == "beta":
+                            self.stop_service(proc, directory)
+                    if name == "alpha":
+                        self.wait_until(lambda: b"alpha" not in self.cli("status").stdout)
+
+    def test_adapter_uses_own_session(self):
+        adapter = self.adapter_program(r"""
+while not Path("go").exists(): time.sleep(.01)
+print('{"event":"forget","id":"same"}', flush=True)
+""")
+        a, first, task_a = self.start_service("dev", "pxsh-probe", adapter=adapter)
+        b, second, task_b = self.start_service("dev", "pxsh-probe")
+        task_a("same", "dev")
+        task_b("same", "dev")
+        (self.cwd / "go").touch()
+        self.wait_until(lambda: "same" not in (first / "state").read_text())
+        self.assertIn("same", (second / "state").read_text())
+        self.stop_service(a, first)
+        self.stop_service(b, second)
+
+    def test_adapter_arguments(self):
+        adapter = self.adapter_program("pass\n")
+        for args in [("--adapter", adapter), ("--scope", "TASK_ID", "--adapter", "missing"),
+                     ("--scope", "off", "--adapter", adapter),
+                     ("--scope", "TASK_ID", "--adapter", adapter, "--adapter", adapter)]:
+            self.cli(*args, "run", "--path", "local", "/bin/true", code=125)
+        self.assertFalse((self.cwd / "adapter.pid").exists())
 
     def test_scope_headless_service(self):
         proc, directory, task = self.start_service("dev", "pxsh-probe")
@@ -785,7 +1017,8 @@ if host == "gpu" and cmd == ["exit 0"]:
         b, second, task_b = self.start_service("dev", "pxsh-probe")
         task_a("alpha", "dev")
         task_b("alpha", "dev")
-        for args in [("status",), ("switch", "@1", "gpu"), ("switch", "--id", "alpha", "gpu")]:
+        for args in [("status",), ("switch", "@1", "gpu"), ("switch", "--id", "alpha", "gpu"),
+                     ("forget", "@1"), ("forget", "--id", "alpha")]:
             error = self.cli(*args, code=125).stderr
             for directory in (first, second):
                 self.assertNotIn(directory.name.encode(), error)
