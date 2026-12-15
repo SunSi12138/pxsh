@@ -242,7 +242,15 @@ impl State {
         Ok(state)
     }
 
-    pub fn describe(&self) -> String {
+    pub fn current_id(&self) -> Result<usize, String> {
+        // A direct status query must not create a new assignment.
+        Ok(self
+            .value()?
+            .and_then(|value| self.find(&value))
+            .unwrap_or(0))
+    }
+
+    pub fn describe(&self, current: Option<usize>) -> String {
         use std::fmt::Write;
         if self.scope.is_empty() {
             return "Scope  off".into();
@@ -250,6 +258,9 @@ impl State {
         let mut text = format!("Scope  {}", self.scope);
         for (id, route) in self.routes.iter().enumerate() {
             let _ = write!(text, "\n@{id}  {}  {}", route.value, route.current);
+            if current == Some(id) {
+                text.push_str("  [current]");
+            }
         }
         text
     }
@@ -511,8 +522,12 @@ mod tests {
         let saved = State::load(&runtime.dir).unwrap();
         assert!(saved.service);
         assert_eq!(
-            saved.describe(),
+            saved.describe(None),
             "Scope  _TASK_2\n@0  default  dev\n@1  default  dev\n@2  对话2  dev"
+        );
+        assert_eq!(
+            saved.describe(Some(1)),
+            "Scope  _TASK_2\n@0  default  dev\n@1  default  dev  [current]\n@2  对话2  dev"
         );
         assert_eq!(saved.routes[2].previous, "local");
     }

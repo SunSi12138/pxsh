@@ -40,7 +40,9 @@ pxsh list
 
 The static binary uses the system OpenSSH client and Bash. `doctor` checks local requirements without connecting. Tab completion at a shell prompt comes from that shell and its configuration. pxsh requires no completion package and ships no custom completion scripts.
 
-**Upgrading to 0.7.0** — Close old sessions and update scripts and service units. Direct terminals now use `pxsh [HOST]` and both local launch modes use `pxsh run HOST [PROGRAM [ARGS...]]`. The old `enter` and `use` commands and the `--` separator are gone. Specify a target for every `run`. Put `-F FILE`, `--scope NAME`, `--path` or `--follow` before `run` or between `run` and `HOST`. Arguments after the program belong to that program.
+**Upgrading from 0.7.0** — Restart running agents and their services under pxsh 0.7.1. Existing systemd units need no changes.
+
+**Upgrading from earlier versions** — Close old sessions and update scripts and service units. Direct terminals now use `pxsh [HOST]` and both local launch modes use `pxsh run HOST [PROGRAM [ARGS...]]`. The old `enter` and `use` commands and the `--` separator are gone. Specify a target for every `run`. Put `-F FILE`, `--scope NAME`, `--path` or `--follow` before `run` or between `run` and `HOST`. Arguments after the program belong to that program.
 
 ## SSH and forwarding
 
@@ -77,7 +79,18 @@ In an interactive pxsh terminal, **type a full command at the start of a fresh l
 
 Switching direct terminals keeps the previous shell open. A program started with `pxsh local` returns to the selected terminal on exit. Ordinary `pxsh run` ends when its foreground program exits.
 
-**To pass a line through, start with a space.** pxsh cannot infer shell context, including here-documents. The space is passed through too. Recognition is off during bracketed paste and on the alternate screen. Ordinary input, including `pxsh run` and `pxsh exec`, goes to the foreground program. pxsh never scans scripts for these commands.
+**For keyboard input only**, a leading space passes the entire line to the foreground program. pxsh cannot infer shell context, including here-documents. Recognition is off during bracketed paste and on the alternate screen. Ordinary input, including `pxsh run` and `pxsh exec`, goes to the foreground program.
+
+## Switch from an agent
+
+To return from an SSH host, send **`pxsh switch local` as one Bash tool call**. Send `hostname` in the next call to verify the change. This works even if the remote host has no pxsh installed.
+
+For a managed `bash -c` or `bash -lc` invocation, pxsh handles these standalone commands on the client regardless of the active target.
+
+- `pxsh switch HOST`, `pxsh switch -`, `pxsh switch @N HOST`, `pxsh switch --id VALUE HOST`
+- `pxsh status`, `pxsh list`, `pxsh help`, `pxsh --help`, `pxsh -h`, `pxsh --version`
+
+Use one plain command per call. Pipelines, expansions, scripts and compound commands such as `pxsh switch local && hostname` follow normal Bash routing. So do `pxsh run` and `pxsh exec`.
 
 ## One host per conversation
 
@@ -88,6 +101,10 @@ pxsh --scope CODEX_THREAD_ID run local codex --no-daemon
 ```
 
 After two conversations have each invoked Bash, use `pxsh status` to see their numbers. Type `pxsh switch @1 linux-a` and `pxsh switch @2 mac-c` to separate them.
+
+With scope enabled, `pxsh status` lists all assignments and marks the caller's row with `[current]`, even when several conversations share a host. Keyboard input and callers without a matching ID use `@0`. Without scope, the CLI prints just the target.
+
+Direct status queries are read-only. An agent's first Bash call registers its ID as usual, even for `pxsh status`.
 
 - `@0` is the default for missing or empty values. Each new ID inherits that default on its first Bash call. Typing `pxsh switch linux-b` interactively changes `@0` and leaves registered conversations alone.
 - When a local program invokes `pxsh switch linux-b` directly, the command uses the caller's conversation variable, falling back to `@0` within the session.

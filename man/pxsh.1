@@ -1,4 +1,4 @@
-.TH PXSH 1 "2026-12-15" "pxsh 0.7.0" "User Commands"
+.TH PXSH 1 "2026-12-15" "pxsh 0.7.1" "User Commands"
 .SH NAME
 pxsh \- switch SSH terminals and forward Bash calls from local programs
 .SH SYNOPSIS
@@ -64,7 +64,11 @@ List \fBlocal\fR and explicit SSH host aliases.
 The list skips patterns and does not evaluate Match conditions.
 .TP
 .B status
-Show the current target and any assignments by scope.
+Print the target name.
+With a scope, list all assignments and append \fB[current]\fR to
+the row matching the caller's scope value.
+An interactive keyboard command or an unmatched value selects \fB@0\fR.
+Querying status directly does not register a new value.
 .TP
 \fBswitch\fR [\fB@\fR\fIN\fR | \fB\-\-id\fR \fIVALUE\fR] \fIHOST\fR
 Change the target for the caller's scope or the session default.
@@ -120,6 +124,21 @@ Print usage.
 .TP
 .B \-\-version
 Print the version.
+.SH COMMANDS FROM AGENTS
+When a local program invokes a managed \fBbash \-c\fR or \fBbash \-lc\fR,
+pxsh handles a standalone \fBpxsh switch\fR with a target,
+\fBpxsh status\fR, \fBpxsh list\fR, \fBpxsh help\fR,
+\fBpxsh \-\-help\fR, \fBpxsh \-h\fR or \fBpxsh \-\-version\fR
+on the client even when the target is remote.
+The usual \fB\-\fR, \fB@\fR\fIN\fR and \fB\-\-id\fR forms of
+\fBswitch\fR are supported.
+The first Bash invocation registers the caller's scope value as usual,
+even for \fBpxsh status\fR.
+.PP
+To return to the client, send \fBpxsh switch local\fR in one call
+and run the next command in a separate call.
+Pipelines, expansions, compound commands, scripts,
+\fBpxsh run\fR and \fBpxsh exec\fR follow normal routing.
 .SH INTERACTIVE COMMANDS
 In an interactive pxsh terminal, type any of the following commands
 at the start of a fresh input line and press Enter.
@@ -153,7 +172,8 @@ Show hosts, assignments or interactive commands.
 .B pxsh exit
 End the session and close its terminals.
 .PP
-Type a leading space to pass one of these lines to the foreground program.
+For keyboard input only, type a leading space to pass the line
+to the foreground program.
 Other commands, including \fBpxsh run\fR and \fBpxsh exec\fR,
 pass through to the current shell.
 pxsh suspends recognition during bracketed paste and on the alternate screen.

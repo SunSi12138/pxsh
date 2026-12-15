@@ -29,7 +29,7 @@ const HELP: &str = r#"SSH terminals and per-session Bash forwarding on Linux
   pxsh run HOST [PROGRAM [ARGS...]]  Start a local program or shell, forward Bash to HOST
   pxsh exec [-t|-T] HOST 'COMMAND'   Run one command over SSH
   pxsh list                          List local and configured SSH hosts
-  pxsh status                        Show the target and any scoped assignments
+  pxsh status                        List targets and mark the current scope
   pxsh switch HOST                   Switch the caller's target (- for previous)
   pxsh switch @N HOST                Switch assignment N (@0 is the default)
   pxsh switch --id VALUE HOST        Assign a target by scope value
@@ -48,9 +48,10 @@ Use exec -t to force a PTY or exec -T to disable it.
 
 In an interactive session, type pxsh switch, pxsh status or pxsh help at line start.
 A leading space passes the line to the foreground program.
+In managed Bash calls, run pxsh switch, status or list as a standalone command.
 Direct file operations by local programs stay local. See pxsh(1) for details."#;
 
-fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Command {
+fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Result<Command, String> {
     let mut ssh = Command::new("ssh");
     if !file.is_empty() {
         ssh.args(["-F", file]);
@@ -69,7 +70,27 @@ fn ssh(file: &str, host: &str, request: Option<(&str, bool)>) -> Command {
         // Let OpenSSH handle RemoteCommand and RequestTTY for direct terminals.
         ssh.args(["--", host]);
     }
-    ssh
+    // OpenSSH also invokes local helpers for connection probes. Never
+    // forward a ProxyCommand through the host we are switching away from.
+    if let Some(dir) = env::var_os("PXSH_SESSION_DIR").map(PathBuf::from) {
+        if let Some(path) = env::var_os("PATH") {
+            let bin = dir.join("bin");
+            let path = env::join_paths(env::split_paths(&path).filter(|p| p != &bin))
+                .map_err(|_| "invalid PATH")?;
+            ssh.env("PATH", path);
+        }
+        let original = dir.join("original-bash");
+        ssh.env_remove("PXSH_SESSION_DIR").env(
+            "SHELL",
+            if platform::executable(&original) {
+                &original
+            } else {
+                Path::new("/bin/sh")
+            },
+        );
+    }
+    ssh.env_remove("PXSH_CONTROL_DIR");
+    Ok(ssh)
 }
 
 fn inventory(hosts: &Hosts, numbered: bool) -> String {
@@ -119,11 +140,35 @@ fn default_host(login: bool) -> Result<String, String> {
     Ok(LOCAL.into())
 }
 
+// Recognize only a complete, literal management command. Anything requiring
+// shell evaluation must stay on the selected host, including pipelines.
+fn management(script: &str) -> Option<Vec<String>> {
+    let script = script.trim_matches([' ', '\t', '\n']);
+    let rest = script.strip_prefix("pxsh")?.strip_prefix([' ', '\t'])?;
+    let words = rest.split_ascii_whitespace();
+    if !matches!(
+        words.clone().next()?,
+        "switch" | "status" | "list" | "help" | "-h" | "--help" | "--version"
+    ) {
+        return None;
+    }
+    // Permit UTF-8 scope IDs. Bash syntax uses ASCII metacharacters.
+    rest.bytes()
+        .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b" \t._+@:-/=".contains(&b))
+        .then(|| words.map(str::to_owned).collect())
+}
+
 fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
     let dir = env::var_os("PXSH_SESSION_DIR")
         .map(PathBuf::from)
         .ok_or("no active session, refusing to run locally")?;
     let (file, target) = State::destination(&dir)?;
+    let command = remote::command(&args);
+    if let Ok(Some(script)) = command {
+        if let Some(control) = management(script) {
+            return cli(&control, file);
+        }
+    }
     if target == LOCAL {
         let mut bash = platform::native_bash(Some(&dir), login)?;
         return Err(format!(
@@ -131,30 +176,13 @@ fn forward(args: Vec<OsString>, login: bool) -> Result<i32, String> {
             bash.args(args).exec()
         ));
     }
+    command?;
     let mut args = utf8(args)?;
     if login {
         args.insert(0, "-l".into());
     }
-    let line = remote::bash(&args)?;
-    let mut cmd = ssh(&file, &target, Some((&line, sys::interactive())));
-    // Keep the session shim out of OpenSSH's local helpers.
-    if let Some(path) = env::var_os("PATH") {
-        let bin = dir.join("bin");
-        let path = env::join_paths(env::split_paths(&path).filter(|p| p != &bin))
-            .map_err(|_| "invalid PATH")?;
-        cmd.env("PATH", path);
-    }
-    let original = dir.join("original-bash");
-    cmd.env_remove("PXSH_SESSION_DIR")
-        .env_remove("PXSH_CONTROL_DIR")
-        .env(
-            "SHELL",
-            if platform::executable(&original) {
-                &original
-            } else {
-                Path::new("/bin/sh")
-            },
-        );
+    let line = remote::bash(&args);
+    let mut cmd = ssh(&file, &target, Some((&line, sys::interactive())))?;
     Err(format!("cannot start ssh: {}", cmd.exec()))
 }
 
@@ -168,8 +196,7 @@ fn output(msg: fmt::Arguments<'_>) -> Result<(), String> {
     }
 }
 
-fn cli(mut args: &[String]) -> Result<i32, String> {
-    let mut file = String::new();
+fn cli(mut args: &[String], mut file: String) -> Result<i32, String> {
     let mut scope = None;
     let (mut run, mut path_only, mut follow) = (false, false, false);
     while let Some((flag, rest)) = args.split_first() {
@@ -265,7 +292,10 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
             if state.scope.is_empty() {
                 output(format_args!("{}\n", state.routes[0].current))?;
             } else {
-                output(format_args!("{}\n", state.describe()))?;
+                output(format_args!(
+                    "{}\n",
+                    state.describe(Some(state.current_id()?))
+                ))?;
             }
         }
         "switch" => {
@@ -289,7 +319,7 @@ fn cli(mut args: &[String]) -> Result<i32, String> {
             }
             return Err(format!(
                 "cannot start ssh: {}",
-                ssh(&file, &t, Some((script, tty))).exec()
+                ssh(&file, &t, Some((script, tty)))?.exec()
             ));
         }
         _ => {
@@ -329,7 +359,7 @@ fn start() -> Result<i32, String> {
         }
         login::start(&args, login)
     } else {
-        cli(&utf8(args)?)
+        cli(&utf8(args)?, String::new())
     }
 }
 

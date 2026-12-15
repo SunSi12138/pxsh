@@ -1,24 +1,30 @@
-// OpenSSH 将远程命令作为一个字符串交给登录 Shell。只在转发 Bash
-// 的 argv 时使用 POSIX 引号；pxsh exec 直接传递用户的命令字符串。
-pub fn bash(args: &[String]) -> Result<String, String> {
+use std::ffi::OsString;
+
+// Only -c supplies a command string. Never search stdin, scripts or positional
+// arguments for control commands. Local Bash may accept additional options.
+pub fn command(args: &[OsString]) -> Result<Option<&str>, &'static str> {
     for (i, arg) in args.iter().enumerate() {
-        match arg.as_str() {
+        match arg.to_str().ok_or("arguments must be UTF-8")? {
             "--noprofile" | "--norc" | "-l" | "--login" | "-i" | "-li" | "-il" => {}
             "-s" => break,
             "-c" | "-lc" | "-cl" | "-ic" | "-ci" => {
                 let rest = &args[i + 1..];
-                if rest.is_empty() || rest == ["--"] {
-                    return Err("-c requires a command".into());
-                }
-                break;
+                let offset = usize::from(rest.first().is_some_and(|s| s == "--"));
+                let script = rest.get(offset).ok_or("-c requires a command")?;
+                return Ok(script.to_str());
             }
             _ => {
                 return Err(
-                    "Bash forwarding supports interactive use, -c, -lc, -l -c and stdin. Local script files cannot be forwarded".into(),
+                    "Bash forwarding supports interactive use, -c, -lc, -l -c and stdin. Local script files cannot be forwarded",
                 )
             }
         }
     }
+    Ok(None)
+}
+
+// OpenSSH passes a single string to the login shell. Quote each Bash argument.
+pub fn bash(args: &[String]) -> String {
     let mut line = String::from("bash");
     for arg in args {
         line.push_str(" '");
@@ -30,7 +36,7 @@ pub fn bash(args: &[String]) -> Result<String, String> {
         }
         line.push('\'');
     }
-    Ok(line)
+    line
 }
 
 #[cfg(test)]
@@ -40,7 +46,10 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn build(args: &[&str]) -> Result<String, String> {
-        bash(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        command(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
+        Ok(bash(
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        ))
     }
 
     // 模拟 SSH 服务端执行 shell -c，不连接网络。

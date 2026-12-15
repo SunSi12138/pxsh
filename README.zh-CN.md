@@ -40,7 +40,9 @@ pxsh list
 
 静态二进制使用本机的 OpenSSH 客户端和 Bash。`doctor` 只检查本机条件，不连接远端。终端里的 Tab 补全由当前 Shell 及其配置提供。pxsh 不依赖补全包，也不附带专用补全脚本。
 
-**升级到 0.7.0** 时，先退出旧会话，更新脚本和服务配置。直接进入终端统一用 `pxsh [HOST]`，两种本地启动方式统一用 `pxsh run HOST [PROGRAM [ARGS...]]`。旧的 `enter`、`use` 命令和 `--` 分隔符已移除。`run` 必须指定目标。`-F FILE`、`--scope NAME`、`--path` 和 `--follow` 可以放在 `run` 之前或 `run` 与 `HOST` 之间。程序名之后的参数全部交给该程序。
+**从 0.7.0 升级**后，在 pxsh 0.7.1 下重新启动正在运行的 Agent 和相关服务。原有 systemd 配置无需修改。
+
+**从更早版本升级**时，先退出旧会话，更新脚本和服务配置。直接进入终端统一用 `pxsh [HOST]`，两种本地启动方式统一用 `pxsh run HOST [PROGRAM [ARGS...]]`。旧的 `enter`、`use` 命令和 `--` 分隔符已移除。`run` 必须指定目标。`-F FILE`、`--scope NAME`、`--path` 和 `--follow` 可以放在 `run` 之前或 `run` 与 `HOST` 之间。程序名之后的参数全部交给该程序。
 
 ## SSH 和 Bash 转发
 
@@ -77,7 +79,18 @@ Host linux-a
 
 在终端间切换时，原 Shell 保持打开。用 `pxsh local` 启动程序，退出后回到当前选中的终端。普通 `pxsh run` 随前台程序退出而结束。
 
-**要将整行交给前台程序，在行首加一个空格。** pxsh 无法判断当前是否在输入 here-document 等 Shell 内容，空格也会一并传递。在括号粘贴和备用屏幕模式下，pxsh 暂停识别。包括 `pxsh run` 和 `pxsh exec` 在内的普通输入会交给前台程序。pxsh 不会扫描脚本里的命令。
+**仅在键盘输入时**，行首加一个空格就能把整行原样交给前台程序。pxsh 无法判断当前是否在输入 here-document 等 Shell 内容。在括号粘贴和备用屏幕模式下，pxsh 暂停识别。包括 `pxsh run` 和 `pxsh exec` 在内的普通输入会交给前台程序。
+
+## Agent 切换主机
+
+要从 SSH 主机切回本机，让 Agent **单独调用一次 Bash，执行 `pxsh switch local`**。下一次调用再执行 `hostname`，即可验证切换结果。远端无需安装 pxsh。
+
+当 Agent 通过 pxsh 托管的 `bash -c` 或 `bash -lc` 单独执行以下命令时，无论当前目标是哪台主机，pxsh 都在本机处理。
+
+- `pxsh switch HOST`、`pxsh switch -`、`pxsh switch @N HOST`、`pxsh switch --id VALUE HOST`
+- `pxsh status`、`pxsh list`、`pxsh help`、`pxsh --help`、`pxsh -h`、`pxsh --version`
+
+每次只传一条简单命令。管道、Shell 展开、脚本和 `pxsh switch local && hostname` 这类组合命令仍按当前目标执行。`pxsh run` 和 `pxsh exec` 也遵循原有转发规则。
 
 ## 每个对话单独选主机
 
@@ -88,6 +101,10 @@ pxsh --scope CODEX_THREAD_ID run local codex --no-daemon
 ```
 
 让两个对话各调用一次 Bash，然后输入 `pxsh status` 查看编号。用 `pxsh switch @1 linux-a` 和 `pxsh switch @2 mac-c` 给它们分别指定主机。
+
+启用 scope 后，`pxsh status` 列出所有分配。即使多个对话共用同一主机，也只有当前对话那一行带有 `[current]`。直接在终端键入命令或找不到匹配的对话标识时，标记默认行 `@0`。未启用 scope 时，命令行只输出目标名称。
+
+直接查询状态不会登记新对话。如果 Agent 首次调用 Bash 就执行 `pxsh status`，pxsh 会照常登记该对话。
 
 - 变量缺失或为空时使用默认目标 `@0`。新标识第一次调用 Bash 时继承当时的默认目标。在终端直接输入 `pxsh switch linux-b` 只改 `@0`，已登记对话不受影响。
 - 本地程序直接调用 `pxsh switch linux-b` 时，命令会按调用者的对话变量选择目标。会话内没有对话标识时使用 `@0`。

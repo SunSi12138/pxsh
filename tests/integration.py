@@ -456,6 +456,92 @@ input()
         self.assertFalse((self.cwd / "unexpected").exists())
         self.assertEqual(list((self.root / "rt/pxsh").glob("*")), [])
 
+    def test_agent_bash_controls_are_scoped(self):
+        config = self.root / "custom config"
+        config.write_text("Host dev\nHost only-in-custom-config\n")
+        # One local agent starts a new Bash process for every command.
+        agent = r'''
+import os, subprocess
+def call(thread, *args, code=0):
+    env = dict(os.environ, CODEX_THREAD_ID=thread)
+    result = subprocess.run(["bash", *args], env=env, capture_output=True, text=True)
+    assert result.returncode == code, result
+    return result.stdout
+
+probe = 'echo "${TEST_HOST:-local}"'
+first = call("alpha", "-c", "pxsh status")
+assert first.endswith("@1  alpha  dev  [current]\n"), first
+assert call("beta", "-c", probe) == "dev\n"
+hosts = call("alpha", "--noprofile", "-l", "-c", "pxsh list")
+assert "only-in-custom-config" in hosts and "gpu" not in hosts, hosts
+call("alpha", "-lc", "pxsh switch local")
+assert call("alpha", "-c", probe) == "local\n"
+assert call("beta", "-c", probe) == "dev\n"
+call("alpha", "-c", "--", "pxsh switch -")
+call("alpha", "-c", "pxsh switch offline", code=125)
+assert call("alpha", "-c", probe) == "dev\n"
+call("beta", "-c", "pxsh switch local")
+call("beta", "-c", "pxsh switch dev")
+call("alpha", "-c", "pxsh switch --id beta local")
+assert call("alpha", "-c", probe) == "dev\n"
+assert call("beta", "-c", probe) == "local\n"
+call("alpha", "-c", "pxsh switch @2 dev")
+for thread in ("alpha", "beta"):
+    print(call(thread, "-l", "-c", "pxsh status"), end="")
+'''
+        result = self.cli("-F", config, "--scope", "CODEX_THREAD_ID", "run",
+                          "--path", "dev", sys.executable, "-c", agent)
+        # Same target for every row. Only the caller's ID determines the marker.
+        self.assertEqual(result.stdout, (
+            b"Scope  CODEX_THREAD_ID\n@0  default  dev\n@1  alpha  dev  [current]\n@2  beta  dev\n"
+            b"Scope  CODEX_THREAD_ID\n@0  default  dev\n@1  alpha  dev\n@2  beta  dev  [current]\n"
+        ))
+
+    def test_agent_absolute_bash_switch(self):
+        self.strict_or_skip()
+        agent = r'''
+import subprocess
+for command in ("pxsh switch dev", "pxsh status", "pxsh switch local", "pxsh status"):
+    subprocess.run(["/bin/bash", "-lc", command], check=True)
+'''
+        result = self.cli("run", "local", sys.executable, "-c", agent)
+        self.assertEqual(result.stdout, b"dev\ndev\nlocal\nlocal\n")
+
+    def test_agent_switch_uses_local_ssh_helpers(self):
+        # OpenSSH invokes ProxyCommand via SHELL. A switch from dev to gpu
+        # must not launch the new connection's local helper on dev.
+        ssh = self.root / "bin/ssh"
+        helper = r"""
+if host == "gpu" and cmd == ["exit 0"]:
+    import subprocess
+    output = subprocess.check_output([os.environ["SHELL"], "-c", 'echo "${TEST_HOST:-local}"'])
+    if output != b"local\n":
+        sys.exit(1)
+"""
+        ssh.write_text(SSH.replace('if host == "offline":', helper + 'if host == "offline":'))
+        result = self.cli("run", "--path", "dev", "bash", "-lc", "pxsh switch gpu")
+        self.assertEqual(result.stdout, b"gpu\n")
+
+    def test_agent_shell_expressions_stay_remote(self):
+        # A remote executable makes accidental interception visible in stdout.
+        remote = self.root / "server/pxsh"
+        remote.write_text("#!/bin/sh\nprintf '%s:%s\\n' \"$TEST_HOST\" \"$*\"\n")
+        remote.chmod(0o700)
+        for script, expected in [
+            ('echo pxsh status "$TEST_HOST"', b"pxsh status dev\n"),
+            ("pxsh switch local && echo done", b"dev:switch local\ndone\n"),
+            ("pxsh status | cat", b"dev:status\n"),
+            ('pxsh switch "$(echo local)"', b"dev:switch local\n"),
+            ("pxsh switch local\necho done", b"dev:switch local\ndone\n"),
+            ("pxsh exec dev hostname", b"dev:exec dev hostname\n"),
+            ("pxsh run local app", b"dev:run local app\n"),
+        ]:
+            with self.subTest(script=script):
+                result = self.cli("run", "--path", "dev", "bash", "-c", script)
+                self.assertEqual(result.stdout, expected)
+        result = self.cli("run", "--path", "dev", "bash", "-s", stdin=b"pxsh status\n")
+        self.assertEqual(result.stdout, b"dev:status\n")
+
     def run_shell(self, *flags):
         term = Terminal(self.cwd, self.env, "run", *flags, "dev")
         self.addCleanup(term.close)
@@ -503,7 +589,7 @@ input()
         for _ in range(4):
             term.expect("TARGET=dev!")
         term.check_target("dev", "beta")
-        term.control("status", r"@0\s+default\s+dev")
+        term.control("status", r"@0\s+default\s+dev  \[current\]")
         term.expect(r"@1\s+alpha\s+dev")
         term.expect(r"@2\s+beta\s+dev")
         term.control("switch @1 gpu", r"@1\s+alpha\s+gpu")
@@ -728,10 +814,15 @@ input()
         (stale / "live").touch()
         shutil.copyfile(directory / "state", stale / "state")
         self.env["TASK_ID"] = "alpha"
-        self.assertNotIn(b"alpha", self.cli("status").stdout)
+        first = self.cli("status").stdout
+        self.assertNotIn(b"alpha", first)
+        self.assertIn(b"@0  default  local  [current]", first)
         self.assertEqual(self.cli("switch", "gpu").stdout, b"@1  alpha  gpu\n")
         task("alpha", "gpu")
         task("beta", "local")
+        status = self.cli("status").stdout
+        self.assertEqual(status.count(b"[current]"), 1)
+        self.assertIn(b"@1  alpha  gpu  [current]", status)
         self.cli("switch", "-")
         task("alpha", "local")
         self.stop_service(proc, directory)

@@ -19,7 +19,7 @@ fn probe(file: &str, host: &str) -> Result<(), String> {
     if host == LOCAL {
         return Ok(());
     }
-    sys::probe(ssh(file, host, Some(("exit 0", false))))
+    sys::probe(ssh(file, host, Some(("exit 0", false)))?)
 }
 
 fn launch(
@@ -291,7 +291,7 @@ impl Session {
             shell.env("PXSH_CONTROL_DIR", &self.runtime.dir);
             shell
         } else {
-            ssh(&self.file, host, None)
+            ssh(&self.file, host, None)?
         };
         let child = Child::spawn(Some(&self.tty), || Ok(cmd))?;
         self.panes.push(Pane::new(child, Some(host.to_owned())));
@@ -433,7 +433,8 @@ impl Session {
                     self.say(&self.status());
                 }
                 if self.scoped || cmd != "status" {
-                    self.say(&state.describe());
+                    // Keyboard controls act on the terminal default, not a child process's ID.
+                    self.say(&state.describe((cmd == "status").then_some(0)));
                 }
             }
             "list" if rest.is_empty() => self.say(&crate::inventory(&Hosts::read(&self.file)?, false)),
@@ -441,7 +442,7 @@ impl Session {
                 [] => {
                     let state = State::load(&self.runtime.dir)?;
                     if state.routes.len() > 1 {
-                        self.say(&state.describe());
+                        self.say(&state.describe(None));
                         return self.pick(Picker::Scope);
                     }
                     return self.pick_host(0);
